@@ -1,0 +1,78 @@
+name: Bill-Shock Guard
+
+on:
+  pull_request:
+    branches: [ main, master ]
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  bill-shock-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run Bill-Shock Guard Scanner
+        id: scan
+        continue-on-error: true
+        run: |
+          set +e
+          python3 skills/bill-shock-guard/scripts/scan_bill_risks.py . \
+            --ignore examples/vulnerable-demo \
+            --ignore skills/bill-shock-guard/scripts \
+            --ignore tests \
+            --fail-on CRITICAL > bill_shock_report.md
+          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          set -e
+          cat bill_shock_report.md
+
+      - name: Comment on Pull Request
+        if: github.event_name == 'pull_request' && steps.scan.outputs.exit_code != '0'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const report = fs.readFileSync('bill_shock_report.md', 'utf8');
+            const body = [
+              '## 💸 Bill-Shock Guard Alert',
+              'Potential cloud, database, or AI API billing risks were detected in this PR:',
+              '',
+              report.slice(0, 60000),
+              '',
+              '> Review each finding before merging to avoid unexpected cloud bills.'
+            ].join('\n');
+
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body
+            });
+
+      - name: Fail if CRITICAL bill-shock risks found
+        if: steps.scan.outputs.exit_code != '0'
+        run: exit 1
+
+  scanner-self-test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run scanner self-tests
+        run: python3 tests/run_tests.py
