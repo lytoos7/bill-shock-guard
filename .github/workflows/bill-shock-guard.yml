@@ -38,8 +38,20 @@ jobs:
             echo "exit_code=2" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          # The shipped examples/vulnerable-demo/ folder is INTENTIONALLY
+          # risky: it is the detection demo and the self-test fixture, and
+          # every file in it is headed "DEMO FILE: Intentionally contains
+          # bill-shock risks". Scanning it directly is the documented demo
+          # (see README), but it must not trip this repository's own CI
+          # gate, so it is excluded here ONLY when the folder exists (in a
+          # buyer's own repository it normally does not, and nothing is
+          # excluded). The --fail-on CRITICAL threshold is unchanged.
+          IGNORE_ARGS=()
+          if [ -d examples/vulnerable-demo ]; then
+            IGNORE_ARGS=(--ignore examples/vulnerable-demo)
+          fi
           set +e
-          python3 "$SCANNER" . --fail-on CRITICAL > bill_shock_report.md 2> bill_shock_error.log
+          python3 "$SCANNER" . --fail-on CRITICAL "${IGNORE_ARGS[@]}" > bill_shock_report.md 2> bill_shock_error.log
           code=$?
           set -e
           echo "exit_code=$code" >> "$GITHUB_OUTPUT"

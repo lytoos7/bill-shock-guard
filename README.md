@@ -93,6 +93,8 @@ python3 ".claude/skills/bill-shock-guard/scripts/scan_bill_risks.py" src/api/cha
 ### GitHub Actions
 Copy `.github/workflows/bill-shock-guard.yml` from this package into your repository's `.github/workflows/` folder. The workflow finds the scanner wherever the skill is installed in your repo, comments once per pull request (updating its earlier comment on new pushes), skips commenting on fork PRs (whose tokens are read-only), and fails the job on CRITICAL findings. A scanner error (exit code 2) is reported as a scanner failure, never as a findings comment.
 
+Note for this product repository itself: the workflow excludes `examples/vulnerable-demo/` from its own CI gate when that folder is present. That demo is intentionally vulnerable — it exists to demonstrate detection and serves as the self-test fixture — so its expected CRITICAL findings must not fail the product's CI. The exclusion is limited to that folder, the CRITICAL failure threshold is unchanged, and scanning the demo directly (as shown above) still reports every risk.
+
 ---
 
 ## Suppressing a Finding
