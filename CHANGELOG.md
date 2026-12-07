@@ -4,6 +4,19 @@ All notable changes to Bill-Shock Guard are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] - 2026-12-07
+
+### Added
+- Inline suppressions: `bill-shock-guard: ignore <rule-id>` on a flagged line (or the line above it) silences exactly that finding; `--disable-rule <rule-id>` disables a rule for a whole scan.
+- Route detection for Express, Fastify, Hono, FastAPI, Flask, and Laravel registrations, in addition to Next.js handlers.
+
+### Fixed
+- Licensing: the package now ships under the Bill-Shock Guard Commercial License (see `LICENSE`).
+- Unprotected-route rule: an outgoing `Authorization` header no longer counts as authentication, and middleware only suppresses the rule when its stripped code really performs auth/rate limiting and its `matcher` (if any) covers API routes.
+- Scanner correctness: single-file scans work; block comments and multi-line strings are stripped before scanning; bounded worker loops with sleep/backoff are no longer flagged; `onDocumentCreated` writes are no longer misreported as recursive triggers; Supabase chains are flagged once and mutations are ignored; `limit()` matching is per-query with a word boundary; `useEffect` dependency and `setInterval` interval parsing read the actual call arguments; authenticated GET routes are no longer advised to use public CDN caching; upload detection recognises `file.size` caps and ignores non-upload endpoints.
+- GitHub Actions workflow is now a buyer-ready template: it locates the scanner wherever the skill is installed, distinguishes scanner errors from findings, updates a single PR comment instead of spamming new ones, and skips commenting on fork PRs.
+- Installation docs now describe installing from the purchased package, state the Python 3.9+ requirement and Windows `py -3` alternative, and describe web chat interfaces honestly (paste-in instructions instead of local skill loading).
+
 ## [1.1.0] - 2026-12-04
 
 ### Added
@@ -15,8 +28,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `unbounded-firestore-getdocs` false positive: a query variable built with `limit()` many lines above the `getDocs()` call is now recognised as bounded (the call's argument list is parsed, and a bare variable argument is checked against the whole file).
 - `unbounded-supabase-select` false positive: a bare `.select('*')` from unrelated libraries (for example D3) is no longer treated as a Supabase query. Only `.from(...).select(...)` chains and `.select(` calls in files that actually use Supabase are checked, including chains split across lines.
 - `unprotected-paid-api-route` accuracy, in both directions: a project `middleware.ts` / `middleware.js` that performs auth or rate limiting now suppresses the finding (the protection is real but lives outside the route file), and routes are now detected by exported HTTP handlers and `route.*` filenames as well as by path, so scanning a subfolder directly no longer disables the check silently.
-- GitHub Actions workflow: the scanner's exit code is now captured under `set +e` so the `exit_code` output is always written (previously the shell's fail-fast behaviour could skip the capture line), and the audit scan ignores the `tests/` folder, whose fixtures intentionally contain risky patterns.
-- README install command now names the real repository (`lytoos7/bill-shock-guard`) instead of a `<your-github-username>` placeholder.
+- GitHub Actions workflow reliably records the scanner's result on every run, and the audit scan skips the test fixtures.
 - SKILL.md scanner invocation now points at the skill's own directory instead of assuming the working directory.
 
 ## [1.0.0] - 2026-12-04

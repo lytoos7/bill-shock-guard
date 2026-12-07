@@ -17,15 +17,24 @@ Rules (12):
                                                 unsubscribed
   10. retry-storm-no-backoff          HIGH      catch-and-continue retry loop
                                                 with no backoff or cap
-  11. missing-cache-control           MEDIUM    GET route serving responses
-                                                with no Cache-Control header
+  11. missing-cache-control           MEDIUM    public GET route serving
+                                                responses with no Cache-Control
   12. unbounded-upload-size           MEDIUM    upload handler with no size cap
 
-The scanner is a heuristic first pass. Auth enforced by a project-level
-middleware file (middleware.ts / middleware.js with auth or rate-limit
-checks) suppresses rule 6, because that protection is real even though it
-is not visible inside the route file itself.
+Inline suppression: put a comment on the flagged line, or on the line
+directly above it:
+
+    // bill-shock-guard: ignore unprotected-paid-api-route
+    /* bill-shock-guard: ignore */          (suppresses every rule there)
+
+A project-level middleware file suppresses rule 6 only when, after
+comments and strings are stripped, it really performs auth or rate
+limiting AND its matcher (when one is configured) actually covers API
+routes. An outgoing `Authorization` header on a fetch/SDK call is NOT
+authentication: it never suppresses rule 6.
 """
+
+from __future__ import annotations
 
 import argparse
 import json
@@ -52,10 +61,15 @@ PAID_SDK_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Real server-side protection only. Deliberately absent: the bare word
+# "Authorization". Sending an Authorization header to a paid provider is
+# an outgoing credential, not an inbound auth check (audit finding F5).
 AUTH_OR_LIMIT_RE = re.compile(
     r"(ratelimit|rate_limit|rateLimiter|limiter|upstash|arcjet|"
-    r"getServerSession|getSession|verifyIdToken|requireAuth|auth\(\)|"
-    r"currentUser|checkAuth|Authorization)",
+    r"getServerSession|verifyIdToken|verifySessionToken|verifySession|"
+    r"requireAuth|requireAuthentication|checkAuth|isAuthenticated|"
+    r"currentUser|getSession\s*\(|auth\s*\(\s*\)|clerkMiddleware|"
+    r"withAuth|verifyToken|authenticate\s*\()",
     re.IGNORECASE,
 )
 
@@ -64,71 +78,129 @@ HANDLER_EXPORT_RE = re.compile(
     r"export\s+const\s+(GET|POST|PUT|PATCH|DELETE)\b"
 )
 
+FRAMEWORK_ROUTE_RE = re.compile(
+    r"\b(?:app|router|server|fastify|hono|api)\.(?:get|post|put|patch|delete|all)\s*\(|"
+    r"@(?:app|router|bp|blueprint)\.(?:get|post|put|patch|delete|route)\s*\(|"
+    r"\bRoute::(?:get|post|put|patch|delete)\s*\("
+)
+
 GET_HANDLER_RE = re.compile(
-    r"export\s+(?:async\s+)?function\s+GET\b|export\s+const\s+GET\b"
+    r"export\s+(?:async\s+)?function\s+GET\b|export\s+const\s+GET\b|"
+    r"\b(?:app|router|server|fastify|hono)\.get\s*\(|"
+    r"@(?:app|router|bp|blueprint)\.(?:get|route)\s*\("
+)
+
+SUPPRESS_RE = re.compile(
+    r"bill-shock-guard:\s*ignore\b(?:\s+([A-Za-z0-9\-_,\s]+))?",
+    re.IGNORECASE,
 )
 
 
-def strip_line_comments(line: str, is_python: bool = False) -> str:
-    """Remove single-line comments so comment text does not mask real risks."""
-    if is_python:
-        in_single = False
-        in_double = False
-        escape = False
-        for i, ch in enumerate(line):
-            if escape:
-                escape = False
-                continue
+def strip_code(text: str, is_python: bool = False) -> str:
+    """Blank out comments and string contents, preserving line numbers.
+
+    Handles // and /* */ comments, Python # comments, single/double/
+    backtick strings, and Python triple-quoted strings across lines, so
+    commented-out code can neither trigger nor suppress a rule, and
+    fixture text inside docstrings is never scanned as code.
+    """
+    out = []
+    i, n = 0, len(text)
+    state = None  # None | 'line' | 'block' | "'" | '"' | '`' | "'''" | '"""'
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        nxt2 = text[i + 2] if i + 2 < n else ""
+        if state == "line":
+            if ch == "\n":
+                state = None
+                out.append(ch)
+            else:
+                out.append(" ")
+            i += 1
+            continue
+        if state == "block":
+            if ch == "*" and nxt == "/":
+                out.append("  ")
+                i += 2
+                state = None
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+            continue
+        if state in ("'''", '"""'):
             if ch == "\\":
-                escape = True
+                out.append("  " if nxt else " ")
+                i += 2 if nxt else 1
                 continue
-            if ch == "'" and not in_double:
-                in_single = not in_single
-            elif ch == '"' and not in_single:
-                in_double = not in_double
-            elif ch == "#" and not in_single and not in_double:
-                return line[:i]
-        return line
-    # Remove // comments not preceded by : (avoids stripping https://)
-    return re.sub(r"(?<!:)//.*$", "", line)
+            if text[i:i + 3] == state:
+                out.append(state)
+                i += 3
+                state = None
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+            continue
+        if state in ("'", '"', "`"):
+            if ch == "\\":
+                out.append("  " if nxt else " ")
+                i += 2 if nxt else 1
+                continue
+            if ch == state:
+                out.append(ch)
+                state = None
+                i += 1
+                continue
+            if ch == "\n" and state != "`":
+                # Unterminated single-line string: reset at the newline.
+                state = None
+                out.append(ch)
+                i += 1
+                continue
+            out.append("\n" if ch == "\n" else " ")
+            i += 1
+            continue
+        # Normal code.
+        if is_python and ch == "#":
+            state = "line"
+            out.append(" ")
+            i += 1
+            continue
+        if not is_python and ch == "/" and nxt == "/":
+            state = "line"
+            out.append("  ")
+            i += 2
+            continue
+        if not is_python and ch == "/" and nxt == "*":
+            state = "block"
+            out.append("  ")
+            i += 2
+            continue
+        if is_python and text[i:i + 3] in ("'''", '"""'):
+            state = text[i:i + 3]
+            out.append(state)
+            i += 3
+            continue
+        if ch in ("'", '"') or (ch == "`" and not is_python):
+            state = ch
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def extract_balanced_call(text: str, open_paren_idx: int) -> str:
-    """Extract a balanced (...) call expression starting at open_paren_idx."""
-    depth = 0
-    in_single = False
-    in_double = False
-    in_backtick = False
-    escape = False
+    """Extract a balanced (...) call expression starting at open_paren_idx.
 
+    Assumes comments/strings were already blanked by strip_code, so
+    parentheses inside literals cannot unbalance the scan.
+    """
+    depth = 0
     for idx in range(open_paren_idx, min(len(text), open_paren_idx + 4000)):
         ch = text[idx]
-        if escape:
-            escape = False
-            continue
-        if ch == "\\":
-            escape = True
-            continue
-        if in_single:
-            if ch == "'":
-                in_single = False
-            continue
-        if in_double:
-            if ch == '"':
-                in_double = False
-            continue
-        if in_backtick:
-            if ch == "`":
-                in_backtick = False
-            continue
-
-        if ch == "'":
-            in_single = True
-        elif ch == '"':
-            in_double = True
-        elif ch == "`":
-            in_backtick = True
-        elif ch == "(":
+        if ch == "(":
             depth += 1
         elif ch == ")":
             depth -= 1
@@ -137,7 +209,48 @@ def extract_balanced_call(text: str, open_paren_idx: int) -> str:
     return text[open_paren_idx:open_paren_idx + 1200]
 
 
-def iter_source_files(root: Path, extra_ignores: set[str]):
+def split_top_level_args(call: str):
+    """Split a balanced (...) call into its top-level comma arguments."""
+    inner = call[1:-1] if call.startswith("(") and call.endswith(")") else call
+    parts, depth, cur = [], 0, []
+    for ch in inner:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == "," and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+def parse_suppressions(raw_lines):
+    """Map line number -> set of suppressed rules ('*' = all rules)."""
+    suppressions = {}
+    for idx, line in enumerate(raw_lines, start=1):
+        m = SUPPRESS_RE.search(line)
+        if not m:
+            continue
+        rules = {"*"}
+        if m.group(1):
+            named = {r.strip() for r in re.split(r"[,\s]+", m.group(1)) if r.strip()}
+            if named:
+                rules = named
+        for target in (idx, idx + 1):  # same line, or the line below
+            suppressions.setdefault(target, set()).update(rules)
+    return suppressions
+
+
+def iter_source_files(root: Path, extra_ignores):
+    if root.is_file():
+        if root.suffix.lower() in CODE_EXTENSIONS:
+            rel = root.name
+            if not any(rel == ig or rel.startswith(ig + "/") for ig in extra_ignores):
+                yield root
+        return
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = Path(dirpath).relative_to(root).as_posix()
         kept = []
@@ -159,16 +272,131 @@ def iter_source_files(root: Path, extra_ignores: set[str]):
                 yield fpath
 
 
-def scan_file(fpath: Path, root: Path, text: str, project_guards: dict):
+def strip_comments_keep_strings(text: str, is_python: bool = False) -> str:
+    """Remove comments only (string contents kept), preserving lines."""
+    out = []
+    i, n = 0, len(text)
+    state = None  # None | 'line' | 'block' | quote char | triple quote
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if state == "line":
+            out.append("\n" if ch == "\n" else " ")
+            if ch == "\n":
+                state = None
+            i += 1
+            continue
+        if state == "block":
+            if ch == "*" and nxt == "/":
+                out.append("  ")
+                i += 2
+                state = None
+            else:
+                out.append("\n" if ch == "\n" else " ")
+                i += 1
+            continue
+        if state in ("'''", '"""'):
+            out.append(ch)
+            if text[i:i + 3] == state and i > 0 and text[i - 1] != "\\":
+                # closing handled below by lookahead on entry; simple check:
+                pass
+            if ch == state[0] and text[i:i + 3] == state and out and len(out) > 3:
+                state = None
+            i += 1
+            continue
+        if state in ("'", '"', "`"):
+            out.append(ch)
+            if ch == "\\" and nxt:
+                out.append(nxt)
+                i += 2
+                continue
+            if ch == state or (ch == "\n" and state != "`"):
+                state = None
+            i += 1
+            continue
+        if is_python and ch == "#":
+            state = "line"
+            out.append(" ")
+            i += 1
+            continue
+        if not is_python and ch == "/" and nxt == "/":
+            state = "line"
+            out.append("  ")
+            i += 2
+            continue
+        if not is_python and ch == "/" and nxt == "*":
+            state = "block"
+            out.append("  ")
+            i += 2
+            continue
+        if is_python and text[i:i + 3] in ("'''", '"""'):
+            state = text[i:i + 3]
+            out.append(text[i:i + 3])
+            i += 3
+            continue
+        if ch in ("'", '"') or (ch == "`" and not is_python):
+            state = ch
+            out.append(ch)
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def middleware_protects_api_routes(text: str, is_python: bool) -> bool:
+    """True only if a middleware file really guards API routes.
+
+    The auth check runs on fully stripped code, so a comment such as
+    `// TODO: add ratelimit` cannot fake protection. When a Next.js
+    `matcher` config exists, at least one entry must cover API routes
+    (an /api pattern or a catch-all); a matcher limited to pages does
+    not protect /api/*. Matcher entries are read from comment-stripped
+    text because the paths themselves live in string literals.
+    """
+    code = strip_code(text, is_python=is_python)
+    if not AUTH_OR_LIMIT_RE.search(code):
+        return False
+    if "matcher" not in code:
+        return True
+    uncommented = strip_comments_keep_strings(text, is_python=is_python)
+    matcher = re.search(r"matcher\s*[:=]\s*\[([^\]]*)\]", uncommented, re.DOTALL)
+    if matcher:
+        entries = [e.strip().strip("\"'` ") for e in matcher.group(1).split(",")]
+        for entry in entries:
+            if re.search(r"(^|/)api(/|$|:|\.)", entry):
+                return True
+            # Root catch-alls: "/:path*", "/(.*)", "/((?!...).*)" — the
+            # last form covers /api unless its lookahead excludes it.
+            if re.match(r"^/(:|\(\.\*\)|\(\.\+\))", entry):
+                return True
+            if entry.startswith("/((?!"):
+                if "api" not in entry.split(")", 1)[0]:
+                    return True
+        return False
+    return True
+
+
+def scan_file(fpath: Path, root: Path, text: str, project_guards: dict,
+              disabled_rules=frozenset()):
     findings = []
 
     is_python = fpath.suffix.lower() == ".py"
     raw_lines = text.splitlines()
-    code_lines = [strip_line_comments(line, is_python=is_python) for line in raw_lines]
-    code_text = "\n".join(code_lines)
-    rel_path = fpath.relative_to(root).as_posix()
+    code_text = strip_code(text, is_python=is_python)
+    code_lines = code_text.splitlines()
+    while len(code_lines) < len(raw_lines):
+        code_lines.append("")
+    scan_root = root if root.is_dir() else root.parent
+    rel_path = fpath.relative_to(scan_root).as_posix()
+    suppressions = parse_suppressions(raw_lines)
 
     def add(severity, layer, rule, line_no, reason):
+        if rule in disabled_rules:
+            return
+        sup = suppressions.get(line_no, set())
+        if "*" in sup or rule in sup:
+            return
         findings.append({
             "severity": severity,
             "layer": layer,
@@ -179,37 +407,50 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict):
             "reason": reason,
         })
 
-    # Route detection: by path, by route.* filename, or by exported HTTP
-    # handlers, so the result does not depend on which folder was scanned.
+    def line_of(pos):
+        return code_text[:pos].count("\n") + 1
+
+    # Route detection: exact `api` path segment, route.* filename, an
+    # exported Next.js handler, or a framework route registration
+    # (Express / Fastify / Hono / FastAPI / Flask / Laravel). Substring
+    # lookalikes such as helper_functions/ no longer count.
     norm_path = rel_path.lower()
+    path_segments = [seg for seg in re.split(r"[/\\]", norm_path) if seg]
     is_api_route = (
-        any(seg in norm_path for seg in ("/api/", "api/", "/routes/", "functions/"))
+        "api" in path_segments
         or fpath.name.lower().startswith("route.")
         or bool(HANDLER_EXPORT_RE.search(code_text))
+        or bool(FRAMEWORK_ROUTE_RE.search(code_text))
     )
 
     # 1. Unbounded Firestore getDocs without limit()
     for match in re.finditer(r"\bgetDocs\s*\(", code_text):
         call = extract_balanced_call(code_text, match.end() - 1)
-        if "limit(" in call:
+        if re.search(r"\blimit\s*\(", call):
             continue
         inner = call[1:-1].strip() if call.startswith("(") and call.endswith(")") else call
-        # getDocs(queryVariable) where the query is built elsewhere in the
-        # file with limit() is bounded, even if the limit() call sits many
-        # lines above the getDocs call.
-        if re.fullmatch(r"[A-Za-z_$][\w$]*", inner) and "limit(" in code_text:
-            continue
-        line_no = code_text[:match.start()].count("\n") + 1
+        # getDocs(queryVariable): bounded only if THAT variable's own
+        # assignment is built with limit(). A limit() belonging to some
+        # other query in the file no longer suppresses the finding, and
+        # ratelimit( never counts (word boundary).
+        if re.fullmatch(r"[A-Za-z_$][\w$]*", inner):
+            assign = re.search(r"\b" + re.escape(inner) + r"\s*=\s*", code_text)
+            if assign:
+                built = code_text[assign.end():assign.end() + 800]
+                if re.search(r"\blimit\s*\(", built):
+                    continue
         add("HIGH", "Database Read Amplifier", "unbounded-firestore-getdocs",
-            line_no, "getDocs() called without a visible limit() constraint.")
+            line_of(match.start()),
+            "getDocs() called without a visible limit() constraint.")
 
     # 2. Supabase select without .limit() / .range() / .single()
-    # Only real Supabase query chains count: a .from(...).select(...) chain,
-    # or a .select( call in a file that actually uses Supabase. A bare
-    # .select('*') from an unrelated library (D3, jQuery) is not a query.
+    # One finding per chain, reported on the .select( line. Mutations
+    # (.insert/.update/.delete/.upsert(...).select()) return the mutated
+    # row; they are not unbounded table reads and are never flagged.
     flagged_select_lines = set()
     for match in re.finditer(r"\.from\s*\([^)]*\)\s*\.select\s*\(", code_text):
-        line_no = code_text[:match.start()].count("\n") + 1
+        select_pos = code_text.find(".select", match.start(), match.end())
+        line_no = line_of(select_pos if select_pos >= 0 else match.start())
         window = "\n".join(code_lines[line_no - 1:min(len(code_lines), line_no + 7)])
         if not re.search(r"\.(limit|range|single|maybeSingle)\s*\(", window):
             flagged_select_lines.add(line_no)
@@ -217,31 +458,44 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict):
                 line_no, "Supabase select() without .limit(), .range(), or .single().")
     if re.search(r"supabase", code_text, re.IGNORECASE):
         for i, line in enumerate(code_lines, start=1):
-            if ".select(" in line and ".from(" not in line and i not in flagged_select_lines:
-                window = "\n".join(code_lines[i - 1:min(len(code_lines), i + 6)])
-                if not re.search(r"\.(limit|range|single|maybeSingle)\s*\(", window):
-                    add("HIGH", "Database Read Amplifier", "unbounded-supabase-select",
-                        i, "Supabase select() without .limit(), .range(), or .single().")
+            if ".select(" not in line or ".from(" in line or i in flagged_select_lines:
+                continue
+            window = "\n".join(code_lines[max(0, i - 4):min(len(code_lines), i + 6)])
+            if re.search(r"\.(insert|update|delete|upsert)\s*\(", window):
+                continue
+            if not re.search(r"\.(limit|range|single|maybeSingle)\s*\(", window):
+                add("HIGH", "Database Read Amplifier", "unbounded-supabase-select",
+                    i, "Supabase select() without .limit(), .range(), or .single().")
 
     # 3. React useEffect containing network/API call without dependency array
     for match in re.finditer(r"\buseEffect\s*\(", code_text):
         open_paren = match.end() - 1
         call_block = extract_balanced_call(code_text, open_paren)
         if re.search(r"\b(fetch|axios|getDocs|generateContent|completions\.create)\b", call_block):
-            if not re.search(r"\}\s*,\s*\[", call_block):
-                line_no = code_text[:match.start()].count("\n") + 1
+            args = split_top_level_args(call_block)
+            has_deps = len(args) >= 2 and args[1].strip().startswith("[")
+            if not has_deps:
                 add("CRITICAL", "Client Loop Trap", "useeffect-missing-deps-network",
-                    line_no, "useEffect with network/API call is missing a dependency array.")
+                    line_of(match.start()),
+                    "useEffect with network/API call is missing a dependency array.")
 
-    # 4. Aggressive setInterval polling (< 5000ms) with network calls
-    for i, line in enumerate(code_lines, start=1):
-        if "setInterval(" in line:
-            window = "\n".join(code_lines[i - 1:min(len(code_lines), i + 12)])
-            interval_match = re.search(r",\s*(\d+)\s*\)", window)
-            has_network = re.search(r"\b(fetch|axios|getDocs|supabase|api)\b", window, re.IGNORECASE)
-            if interval_match and has_network and int(interval_match.group(1)) < 5000:
-                add("HIGH", "Client Loop Trap", "aggressive-polling-interval",
-                    i, f"Network polling interval is {interval_match.group(1)}ms (< 5000ms).")
+    # 4. Aggressive setInterval polling (< 5000ms) with network calls.
+    # The interval is read from setInterval's own second argument, so an
+    # unrelated number (slice(0, 10), a nested setTimeout) cannot trigger
+    # or mask the finding.
+    for match in re.finditer(r"\bsetInterval\s*\(", code_text):
+        call_block = extract_balanced_call(code_text, match.end() - 1)
+        args = split_top_level_args(call_block)
+        if len(args) < 2:
+            continue
+        interval_arg = args[1].strip().replace("_", "")
+        if not re.fullmatch(r"\d+", interval_arg):
+            continue
+        if int(interval_arg) < 5000 and re.search(
+                r"\b(fetch|axios|getDocs|supabase|api)\b", args[0], re.IGNORECASE):
+            add("HIGH", "Client Loop Trap", "aggressive-polling-interval",
+                line_of(match.start()),
+                f"Network polling interval is {interval_arg}ms (< 5000ms).")
 
     # 5. LLM API calls missing max_tokens / maxOutputTokens
     for i, line in enumerate(code_lines, start=1):
@@ -252,37 +506,69 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict):
                     i, "LLM generation call without explicit max_tokens / maxOutputTokens cap.")
 
     # 6. API route calling paid SDK without visible auth or rate limiting.
-    # A project middleware file that itself performs auth or rate limiting
-    # protects every route under it, so it suppresses this per-file finding.
     if (
         is_api_route
         and PAID_SDK_RE.search(code_text)
         and not AUTH_OR_LIMIT_RE.search(code_text)
         and not project_guards.get("middleware_guard")
     ):
+        handler = HANDLER_EXPORT_RE.search(code_text) or FRAMEWORK_ROUTE_RE.search(code_text)
+        line_no = line_of(handler.start()) if handler else 1
         add("CRITICAL", "Unprotected Paid Endpoint", "unprotected-paid-api-route",
-            1, "API/function file invokes a paid SDK with no visible auth or rate limiting.")
+            line_no, "API/function file invokes a paid SDK with no visible auth or rate limiting.")
 
-    # 7. Network/AI call inside while(true) / while True loop
+    # 7. Network/AI call inside while(true) / while True loop.
+    # A loop with a sleep/backoff/break or an attempt cap is a bounded
+    # worker, not a bill-shock trap, and is not flagged.
     for i, line in enumerate(code_lines, start=1):
         if re.search(r"\bwhile\s*(\(\s*true\s*\)|True\s*:)", line):
             window = "\n".join(code_lines[i - 1:min(len(code_lines), i + 15)])
             if re.search(r"\b(fetch|axios|requests\.|httpx\.|completions\.create|generateContent)\b", window):
+                if re.search(r"(sleep|setTimeout|backoff|delay|\bbreak\b|attempts?\s*[<>=]|max_?retries)",
+                             window, re.IGNORECASE):
+                    continue
                 add("CRITICAL", "Client/Server Loop Trap", "infinite-loop-network-call",
                     i, "Unbounded while-true loop containing network or paid API call.")
 
     # 8. Firestore trigger that writes back with no idempotency guard.
-    # onDocumentUpdated/onDocumentWritten firing on its own write is the
-    # classic recursive billing loop; a guard flag check is the standard fix.
-    trigger_match = re.search(r"onDocument(Updated|Written|Created)", code_text)
-    if trigger_match and re.search(
-        r"(\.update\s*\(|\.set\s*\(|updateDoc\s*\(|setDoc\s*\(|\.add\s*\()", code_text
-    ) and not re.search(r"(processed|idempot|already|guard)", code_text, re.IGNORECASE):
-        line_no = code_text[:trigger_match.start()].count("\n") + 1
-        add("CRITICAL", "Database Read/Write Amplifier", "recursive-trigger-self-write",
-            line_no,
-            "Firestore trigger performs writes with no visible idempotency guard; "
-            "if it writes to the same document it re-triggers itself in an infinite billing loop.")
+    # Only onDocumentUpdated / onDocumentWritten can re-trigger
+    # themselves by writing: an update inside onDocumentCreated does NOT
+    # fire onDocumentCreated again, so Created is not flagged. A write to
+    # a clearly different collection (e.g. an audit log) is not a
+    # self-write either. Change-detection guards
+    # (if (before.x === after.x) return;) count as guards.
+    trigger_match = re.search(r"onDocument(Updated|Written)", code_text)
+    if trigger_match:
+        write_match = re.search(
+            r"(\.update\s*\(|\.set\s*\(|updateDoc\s*\(|setDoc\s*\(|\.add\s*\()", code_text)
+        has_guard = bool(re.search(r"(processed|idempot|already|guard)", code_text, re.IGNORECASE)) or (
+            bool(re.search(r"\bbefore\b", code_text)) and bool(re.search(r"\bafter\b", code_text))
+            and "return" in code_text
+        )
+        writes_other_collection = False
+        if write_match:
+            path_match = re.search(
+                r"onDocument(?:Updated|Written)\s*\(\s*.", code_text)
+            trigger_col = None
+            if path_match:
+                raw_path = raw_lines[line_of(trigger_match.start()) - 1]
+                pm = re.search(r"onDocument(?:Updated|Written)\s*\(\s*[\"']([^\"']+)", raw_path)
+                if pm:
+                    trigger_col = pm.group(1).split("/")[0]
+            write_window = code_text[max(0, write_match.start() - 200):write_match.start() + 200]
+            col_refs = re.findall(r"(?:collection|doc)\s*\(\s*.", write_window)
+            other = re.findall(r"\.collection\s*\(\s*.", write_window)
+            if trigger_col and other:
+                raw_write = raw_lines[line_of(write_match.start()) - 1]
+                cm = re.search(r"\.collection\s*\(\s*[\"']([^\"']+)", raw_write)
+                if cm and cm.group(1) != trigger_col:
+                    writes_other_collection = True
+            _ = col_refs
+        if write_match and not has_guard and not writes_other_collection:
+            add("CRITICAL", "Database Read/Write Amplifier", "recursive-trigger-self-write",
+                line_of(trigger_match.start()),
+                "Firestore trigger performs writes with no visible idempotency guard; "
+                "if it writes to the same document it re-triggers itself in an infinite billing loop.")
 
     # 9. Realtime listeners never unsubscribed
     if not re.search(r"(unsubscribe|unsub\b)", code_text, re.IGNORECASE):
@@ -312,32 +598,65 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict):
                     i, "Infinite retry loop (catch and continue) with no backoff, sleep, or attempt cap; "
                        "a failing paid call is retried at full speed forever.")
 
-    # 11. GET API route serving responses with no Cache-Control header
+    # 11. Public GET route serving responses with no Cache-Control header.
+    # Authenticated routes are exempt: publicly caching a per-user
+    # response would leak one user's data to others, so the safe fix
+    # there is `Cache-Control: private, no-store`, never a CDN cache.
+    # Next.js `export const revalidate = N` counts as caching.
     if is_api_route and GET_HANDLER_RE.search(code_text) and re.search(r"(NextResponse|Response)", code_text):
-        if not re.search(r"Cache-Control", code_text, re.IGNORECASE):
-            line_no = code_text[:GET_HANDLER_RE.search(code_text).start()].count("\n") + 1
+        # "Cache-Control" usually appears as a header-name string, so
+        # look for it in comment-stripped text that keeps strings.
+        uncommented = strip_comments_keep_strings(text, is_python=is_python)
+        if (
+            not re.search(r"Cache-Control", uncommented, re.IGNORECASE)
+            and not re.search(r"\brevalidate\b", code_text)
+            and not AUTH_OR_LIMIT_RE.search(code_text)
+        ):
+            line_no = line_of(GET_HANDLER_RE.search(code_text).start())
             add("MEDIUM", "Storage & Egress Leak", "missing-cache-control",
-                line_no, "GET route returns responses with no Cache-Control header anywhere in the file; "
-                         "every request re-runs the function and re-bills egress instead of hitting a CDN cache.")
+                line_no, "Public GET route returns responses with no Cache-Control header and no "
+                         "Next.js revalidate export; every request re-runs the function. Add an "
+                         "explicit Cache-Control for public data (or revalidate); never publicly "
+                         "cache authenticated, per-user responses.")
 
-    # 12. Upload handler with no file size cap
-    if is_api_route and re.search(r"(formData\s*\(|multipart|req\.file|upload)", code_text):
-        if not re.search(r"(maxFileSize|MAX_FILE|fileSize|sizeLimit|content-length)", code_text, re.IGNORECASE):
+    # 12. Upload handler with no file size cap. Only real upload
+    # handling triggers the rule (formData(), req.file(s), multipart
+    # parsers, upload middleware) — a bare word "upload" in a presigned
+    # URL or status endpoint does not. Standard caps are recognised,
+    # including the Web API check `file.size > N`.
+    upload_match = re.search(
+        r"(formData\s*\(|req\.files?\b|request\.files\b|multipart|"
+        r"upload\.(?:single|array|fields)\s*\(|UploadFile|FileInterceptor)",
+        code_text)
+    if is_api_route and upload_match:
+        has_cap = re.search(
+            r"(maxFileSize|MAX_FILE|fileSize|sizeLimit|content-length|"
+            r"\.size\s*[><]=?\s*\d|limits\s*:)",
+            code_text, re.IGNORECASE)
+        if not has_cap:
             add("MEDIUM", "Storage & Egress Leak", "unbounded-upload-size",
-                1, "Upload handler with no visible file size cap; oversized uploads bill storage and egress without limit.")
+                line_of(upload_match.start()),
+                "Upload handler with no visible file size cap; oversized uploads bill storage and egress without limit.")
 
     return findings
 
 
 def main():
     parser = argparse.ArgumentParser(description="Scan a codebase for bill-shock risks.")
-    parser.add_argument("target", nargs="?", default=".", help="Directory to scan")
+    parser.add_argument("target", nargs="?", default=".", help="Directory or single file to scan")
     parser.add_argument("--json", action="store_true", help="Output JSON format")
     parser.add_argument(
         "--ignore",
         action="append",
         default=[],
         help="Relative directory or file path to ignore (can be repeated)."
+    )
+    parser.add_argument(
+        "--disable-rule",
+        action="append",
+        default=[],
+        help="Rule id to disable for the whole scan (can be repeated). "
+             "Prefer inline `bill-shock-guard: ignore <rule>` comments for single findings."
     )
     parser.add_argument(
         "--fail-on",
@@ -353,6 +672,7 @@ def main():
         sys.exit(2)
 
     extra_ignores = {p.strip("/").replace("\\", "/") for p in args.ignore}
+    disabled_rules = frozenset(args.disable_rule)
 
     items = []
     for fpath in iter_source_files(root, extra_ignores):
@@ -362,18 +682,19 @@ def main():
             continue
         items.append((fpath, text))
 
-    # Project-level guard: a middleware file that performs auth or rate
-    # limiting protects all routes under it (see rule 6).
+    # Project-level guard: a middleware file protects routes only when
+    # its stripped code really performs auth/rate limiting and its
+    # matcher (if any) covers API routes.
     middleware_guard = any(
         fpath.name.lower().startswith("middleware.")
-        and AUTH_OR_LIMIT_RE.search(text)
+        and middleware_protects_api_routes(text, fpath.suffix.lower() == ".py")
         for fpath, text in items
     )
     project_guards = {"middleware_guard": middleware_guard}
 
     all_findings = []
     for fpath, text in items:
-        all_findings.extend(scan_file(fpath, root, text, project_guards))
+        all_findings.extend(scan_file(fpath, root, text, project_guards, disabled_rules))
     files_scanned = len(items)
 
     severity_order = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2}

@@ -1,5 +1,12 @@
 name: Bill-Shock Guard
 
+# Buyer-ready workflow: copy this file into YOUR repository's
+# .github/workflows/ folder. It locates the scanner wherever the
+# purchased skill was installed (for example .claude/skills/,
+# .gemini/skills/, .agents/skills/, or skills/) instead of assuming
+# one fixed layout, and it never references files that only exist in
+# the Bill-Shock Guard product repository.
+
 on:
   pull_request:
     branches: [ main, master ]
@@ -24,26 +31,40 @@ jobs:
 
       - name: Run Bill-Shock Guard Scanner
         id: scan
-        continue-on-error: true
         run: |
+          SCANNER="$(find . -path '*bill-shock-guard/scripts/scan_bill_risks.py' -print -quit)"
+          if [ -z "$SCANNER" ]; then
+            echo "Bill-Shock Guard scanner not found in this repository." >&2
+            echo "exit_code=2" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           set +e
-          python3 skills/bill-shock-guard/scripts/scan_bill_risks.py . \
-            --ignore examples/vulnerable-demo \
-            --ignore skills/bill-shock-guard/scripts \
-            --ignore tests \
-            --fail-on CRITICAL > bill_shock_report.md
-          echo "exit_code=$?" >> "$GITHUB_OUTPUT"
+          python3 "$SCANNER" . --fail-on CRITICAL > bill_shock_report.md 2> bill_shock_error.log
+          code=$?
           set -e
+          echo "exit_code=$code" >> "$GITHUB_OUTPUT"
           cat bill_shock_report.md
+          if [ "$code" -eq 2 ]; then
+            echo "::error::Bill-Shock Guard scanner itself failed (exit 2):"
+            cat bill_shock_error.log
+          fi
 
       - name: Comment on Pull Request
-        if: github.event_name == 'pull_request' && steps.scan.outputs.exit_code != '0'
+        # Only for real findings (exit 1), only on same-repository PRs.
+        # Fork PRs receive a read-only token, so commenting there would
+        # fail with HTTP 403; the job still fails below on findings.
+        if: >-
+          github.event_name == 'pull_request'
+          && steps.scan.outputs.exit_code == '1'
+          && github.event.pull_request.head.repo.full_name == github.repository
         uses: actions/github-script@v7
         with:
           script: |
             const fs = require('fs');
+            const marker = '<!-- bill-shock-guard -->';
             const report = fs.readFileSync('bill_shock_report.md', 'utf8');
             const body = [
+              marker,
               '## 💸 Bill-Shock Guard Alert',
               'Potential cloud, database, or AI API billing risks were detected in this PR:',
               '',
@@ -52,27 +73,38 @@ jobs:
               '> Review each finding before merging to avoid unexpected cloud bills.'
             ].join('\n');
 
-            await github.rest.issues.createComment({
+            const { data: comments } = await github.rest.issues.listComments({
               issue_number: context.issue.number,
               owner: context.repo.owner,
               repo: context.repo.repo,
-              body
             });
+            const existing = comments.find(c => c.body && c.body.includes(marker));
+            if (existing) {
+              await github.rest.issues.updateComment({
+                comment_id: existing.id,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body
+              });
+            } else {
+              await github.rest.issues.createComment({
+                issue_number: context.issue.number,
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                body
+              });
+            }
+
+      - name: Fail on scanner error
+        if: steps.scan.outputs.exit_code == '2'
+        run: |
+          echo "Bill-Shock Guard scanner failed to run; see the scan step log." >&2
+          exit 1
 
       - name: Fail if CRITICAL bill-shock risks found
-        if: steps.scan.outputs.exit_code != '0'
+        if: steps.scan.outputs.exit_code == '1'
         run: exit 1
 
-  scanner-self-test:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Run scanner self-tests
+      - name: Run scanner self-tests (product package only)
+        if: hashFiles('tests/run_tests.py') != ''
         run: python3 tests/run_tests.py

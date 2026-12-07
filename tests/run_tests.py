@@ -5,6 +5,10 @@ Self-tests for the Bill-Shock Guard scanner.
 Run:  python3 tests/run_tests.py
 Exit code 0 means every case passed. Fixtures are written to a temp
 directory; the shipped vulnerable demo is scanned read-only.
+
+A scanner crash (non-zero exit with unparseable output) FAILS the
+suite: run_scan raises, and main() converts that into a failed check
+instead of letting negative assertions pass on an empty result.
 """
 
 import json
@@ -20,6 +24,10 @@ DEMO = REPO / "examples" / "vulnerable-demo"
 RESULTS = []
 
 
+class ScanCrash(RuntimeError):
+    pass
+
+
 def run_scan(target: Path, *extra_args: str):
     proc = subprocess.run(
         [sys.executable, str(SCANNER), str(target), "--json", *extra_args],
@@ -28,13 +36,30 @@ def run_scan(target: Path, *extra_args: str):
     try:
         data = json.loads(proc.stdout)
     except json.JSONDecodeError:
-        return proc.returncode, []
+        raise ScanCrash(
+            f"scanner crashed on {target}: exit={proc.returncode} "
+            f"stderr={proc.stderr.strip()[:300]}")
     return proc.returncode, data["findings"]
 
 
 def check(name: str, condition: bool, detail: str = ""):
     RESULTS.append((name, condition, detail))
     print(f"{'PASS' if condition else 'FAIL'}  {name}" + (f"  ({detail})" if detail and not condition else ""))
+
+
+def check_scan(name: str, target: Path, condition_fn, detail: str = ""):
+    """Run a scan and check its findings; a crash is a failure, and a
+    clean scan must have exited 0 (negative tests may not pass on a
+    crashed or errored scanner)."""
+    try:
+        rc, findings = run_scan(target)
+    except ScanCrash as exc:
+        check(name, False, str(exc))
+        return
+    if rc != 0:
+        check(name, False, f"scanner exit={rc}")
+        return
+    check(name, condition_fn(findings), detail or f"got {rules(findings)}")
 
 
 def write(root: Path, rel: str, content: str):
@@ -143,12 +168,56 @@ export async function POST(req: Request) {
 }
 '''
 
+# F5 regression: the ONLY "Authorization" in the file is an outgoing
+# header sent to the paid provider. That is not authentication.
+ROUTE_OUTGOING_AUTH_HEADER = '''
+import OpenAI from "openai";
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+export async function POST(req: Request) {
+  const { prompt } = await req.json();
+  const upstream = await fetch("https://api.example.com/v1/run", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + process.env.PROVIDER_KEY },
+    body: JSON.stringify({ prompt }),
+  });
+  const r = await openai.chat.completions.create({ model: "gpt-4o", messages: [{ role: "user", content: prompt }], max_tokens: 100 });
+  return Response.json({ ok: true, upstream: upstream.status });
+}
+'''
+
 MIDDLEWARE = '''
 import { getServerSession } from "next-auth";
 export async function middleware(req: Request) {
   const session = await getServerSession();
   if (!session) return new Response("Unauthorized", { status: 401 });
 }
+'''
+
+# F6 regression: protection exists only inside a comment.
+MIDDLEWARE_COMMENT_ONLY = '''
+// TODO: add ratelimit later
+export function middleware(req: Request) {
+  return undefined;
+}
+'''
+
+# F6 regression: real auth, but the matcher excludes /api/*.
+MIDDLEWARE_MATCHER_PAGES_ONLY = '''
+import { getServerSession } from "next-auth";
+export async function middleware(req: Request) {
+  const session = await getServerSession();
+  if (!session) return new Response("Unauthorized", { status: 401 });
+}
+export const config = { matcher: ["/dashboard/:path*", "/settings"] };
+'''
+
+MIDDLEWARE_MATCHER_API = '''
+import { getServerSession } from "next-auth";
+export async function middleware(req: Request) {
+  const session = await getServerSession();
+  if (!session) return new Response("Unauthorized", { status: 401 });
+}
+export const config = { matcher: ["/api/:path*"] };
 '''
 
 GET_NO_CACHE = '''
@@ -162,6 +231,16 @@ GET_WITH_CACHE = '''
 export async function GET() {
   const data = await loadExpensiveReport();
   return Response.json({ data }, { headers: { "Cache-Control": "public, max-age=300" } });
+}
+'''
+
+GET_AUTHENTICATED = '''
+import { getServerSession } from "next-auth";
+export async function GET() {
+  const session = await getServerSession();
+  if (!session) return new Response("Unauthorized", { status: 401 });
+  const data = await loadMyBilling(session.user.id);
+  return Response.json({ data });
 }
 '''
 
@@ -190,83 +269,222 @@ export function Live() {
 }
 '''
 
+SUPABASE_BAD_MULTILINE = '''
+import { supabase } from "../lib/supabase";
+export async function load() {
+  const { data } = await supabase
+    .from("posts")
+    .select("*");
+  return data;
+}
+'''
+
+SUPABASE_MUTATION = '''
+import { supabase } from "../lib/supabase";
+export async function createPost(body: string) {
+  const { data } = await supabase.from("posts").insert({ body }).select();
+  return data;
+}
+'''
+
+UPLOAD_NO_CAP = '''
+export async function POST(req: Request) {
+  const form = await req.formData();
+  const file = form.get("file");
+  await saveToStorage(file);
+  return Response.json({ ok: true });
+}
+'''
+
+UPLOAD_WITH_SIZE_CHECK = '''
+export async function POST(req: Request) {
+  const form = await req.formData();
+  const file = form.get("file") as File;
+  if (file.size > 5_000_000) return new Response("Too large", { status: 413 });
+  await saveToStorage(file);
+  return Response.json({ ok: true });
+}
+'''
+
+UPLOAD_WORD_ONLY = '''
+export async function POST(req: Request) {
+  const { name } = await req.json();
+  const url = await createPresignedUploadUrl(name);
+  return Response.json({ url });
+}
+'''
+
+WORKER_WITH_SLEEP = '''
+import requests
+import time
+
+def poll_forever():
+    while True:
+        res = requests.get("https://api.example.com/paid-endpoint")
+        print(res.status_code)
+        time.sleep(60)
+'''
+
+TRIGGER_CREATED = '''
+import { onDocumentCreated } from "firebase-functions/v2/firestore";
+import { getFirestore } from "firebase-admin/firestore";
+
+export const stamp = onDocumentCreated("posts/{id}", async (event) => {
+  const db = getFirestore();
+  await db.doc(`posts/${event.params.id}`).update({ stamped: true });
+});
+'''
+
+TRIGGER_CHANGE_GUARD = '''
+import { onDocumentUpdated } from "firebase-functions/v2/firestore";
+import { getFirestore } from "firebase-admin/firestore";
+
+export const sync = onDocumentUpdated("posts/{id}", async (event) => {
+  const before = event.data.before.data();
+  const after = event.data.after.data();
+  if (before.status === after.status) return;
+  const db = getFirestore();
+  await db.doc(`posts/${event.params.id}`).update({ synced: true });
+});
+'''
+
+EFFECT_FN_WITH_DEPS = '''
+import { useEffect } from "react";
+function loadStatus() { return fetch("/api/status"); }
+export function C() {
+  useEffect(loadStatus, []);
+  return null;
+}
+'''
+
+INTERVAL_SAFE_WITH_SLICE = '''
+import { useEffect } from "react";
+export function C() {
+  useEffect(() => {
+    const t = setInterval(() => {
+      const top = [1, 2, 3].slice(0, 10);
+      fetch("/api/status");
+      console.log(top);
+    }, 60000);
+    return () => clearInterval(t);
+  }, []);
+  return null;
+}
+'''
+
+COMMENTED_GUARD = '''
+import OpenAI from "openai";
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+export async function POST(req: Request) {
+  const { prompt } = await req.json();
+  /* max_tokens: 500 */
+  const r = await openai.chat.completions.create({ model: "gpt-4o", messages: [{ role: "user", content: prompt }] });
+  return Response.json({ ok: true });
+}
+'''
+
+SUPPRESSED_ROUTE = '''
+import OpenAI from "openai";
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+// bill-shock-guard: ignore unprotected-paid-api-route
+export async function POST(req: Request) {
+  const { prompt } = await req.json();
+  const r = await openai.chat.completions.create({ model: "gpt-4o", messages: [{ role: "user", content: prompt }], max_tokens: 100 });
+  return Response.json({ ok: true });
+}
+'''
+
+WRONG_RULE_SUPPRESSION = '''
+import OpenAI from "openai";
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+// bill-shock-guard: ignore missing-llm-max-tokens
+export async function POST(req: Request) {
+  const { prompt } = await req.json();
+  const r = await openai.chat.completions.create({ model: "gpt-4o", messages: [{ role: "user", content: prompt }], max_tokens: 100 });
+  return Response.json({ ok: true });
+}
+'''
+
+EXPRESS_ROUTE = '''
+import express from "express";
+import OpenAI from "openai";
+const app = express();
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+app.post("/chat", async (req, res) => {
+  const r = await openai.chat.completions.create({ model: "gpt-4o", messages: [], max_tokens: 50 });
+  res.json({ ok: true });
+});
+'''
+
 
 def main():
     # 1. The shipped demo yields exactly the six documented findings.
-    _, findings = run_scan(DEMO)
-    expected = {
-        "unprotected-paid-api-route", "useeffect-missing-deps-network",
-        "infinite-loop-network-call", "missing-llm-max-tokens",
-        "unbounded-firestore-getdocs", "aggressive-polling-interval",
-    }
-    check("demo yields exactly the 6 documented findings",
-          rules(findings) == sorted(expected) and len(findings) == 6,
-          f"got {rules(findings)} n={len(findings)}")
+    try:
+        rc, findings = run_scan(DEMO)
+        expected = {
+            "unprotected-paid-api-route", "useeffect-missing-deps-network",
+            "infinite-loop-network-call", "missing-llm-max-tokens",
+            "unbounded-firestore-getdocs", "aggressive-polling-interval",
+        }
+        check("demo yields exactly the 6 documented findings",
+              rc == 0 and rules(findings) == sorted(expected) and len(findings) == 6,
+              f"rc={rc} got {rules(findings)} n={len(findings)}")
+    except ScanCrash as exc:
+        check("demo yields exactly the 6 documented findings", False, str(exc))
 
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
 
         # 2. Fully protected code stays silent.
         d = base / "safe"; write(d, "api/chat.ts", SAFE_CHAT); write(d, "Feed.tsx", SAFE_FEED)
-        _, f = run_scan(d)
-        check("protected code produces zero findings", f == [], f"got {rules(f)}")
+        check_scan("protected code produces zero findings", d, lambda f: f == [])
 
         # 3. limit() defined far above getDocs(variable) is not flagged.
         d = base / "far"; write(d, "far.ts", FAR_LIMIT)
-        _, f = run_scan(d)
-        check("distant limit() query variable is not flagged",
-              "unbounded-firestore-getdocs" not in rules(f), f"got {rules(f)}")
+        check_scan("distant limit() query variable is not flagged", d,
+                   lambda f: "unbounded-firestore-getdocs" not in rules(f))
 
         # 4. A D3 .select('*') is not a database query.
         d = base / "d3"; write(d, "chart.ts", D3_CHART)
-        _, f = run_scan(d)
-        check("D3 select is not flagged as Supabase", f == [], f"got {rules(f)}")
+        check_scan("D3 select is not flagged as Supabase", d, lambda f: f == [])
 
         # 5. Unguarded Firestore trigger self-write is CRITICAL.
         d = base / "trig"; write(d, "functions/triggers.ts", TRIGGER)
-        _, f = run_scan(d)
-        hit = [x for x in f if x["rule"] == "recursive-trigger-self-write"]
-        check("unguarded trigger write flagged CRITICAL",
-              len(hit) == 1 and hit[0]["severity"] == "CRITICAL", f"got {rules(f)}")
+        check_scan("unguarded trigger write flagged CRITICAL", d,
+                   lambda f: len([x for x in f if x["rule"] == "recursive-trigger-self-write"]) == 1
+                   and [x for x in f if x["rule"] == "recursive-trigger-self-write"][0]["severity"] == "CRITICAL")
 
         # 6. Catch-and-continue retry loop is flagged.
         d = base / "retry"; write(d, "retry.ts", RETRY)
-        _, f = run_scan(d)
-        check("retry storm without backoff is flagged",
-              "retry-storm-no-backoff" in rules(f), f"got {rules(f)}")
+        check_scan("retry storm without backoff is flagged", d,
+                   lambda f: "retry-storm-no-backoff" in rules(f))
 
         # 7. Project middleware with auth suppresses the route finding.
         d = base / "mw"; write(d, "middleware.ts", MIDDLEWARE); write(d, "api/gen.ts", ROUTE_NO_AUTH)
-        _, f = run_scan(d)
-        check("middleware auth suppresses route finding",
-              "unprotected-paid-api-route" not in rules(f), f"got {rules(f)}")
+        check_scan("middleware auth suppresses route finding", d,
+                   lambda f: "unprotected-paid-api-route" not in rules(f))
 
         # 8. Route detection works by handler export, whatever folder is scanned.
         d = base / "bare"; write(d, "handler.ts", ROUTE_NO_AUTH)
-        _, f = run_scan(d)
-        check("handler export alone marks a route (path independent)",
-              "unprotected-paid-api-route" in rules(f), f"got {rules(f)}")
+        check_scan("handler export alone marks a route (path independent)", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
 
         # 9. GET route without Cache-Control is MEDIUM; with header it is silent.
         d = base / "cache1"; write(d, "feed.ts", GET_NO_CACHE)
-        _, f = run_scan(d)
-        hit = [x for x in f if x["rule"] == "missing-cache-control"]
-        check("GET route without Cache-Control flagged MEDIUM",
-              len(hit) == 1 and hit[0]["severity"] == "MEDIUM", f"got {rules(f)}")
+        check_scan("GET route without Cache-Control flagged MEDIUM", d,
+                   lambda f: len([x for x in f if x["rule"] == "missing-cache-control"]) == 1
+                   and [x for x in f if x["rule"] == "missing-cache-control"][0]["severity"] == "MEDIUM")
         d = base / "cache2"; write(d, "feed.ts", GET_WITH_CACHE)
-        _, f = run_scan(d)
-        check("GET route with Cache-Control is silent",
-              "missing-cache-control" not in rules(f), f"got {rules(f)}")
+        check_scan("GET route with Cache-Control is silent", d,
+                   lambda f: "missing-cache-control" not in rules(f))
 
         # 10. Listener without unsubscribe flagged; with unsubscribe silent.
         d = base / "lis1"; write(d, "Live.tsx", LISTENER_BAD)
-        _, f = run_scan(d)
-        check("onSnapshot without unsubscribe flagged",
-              "unsubscribed-realtime-listener" in rules(f), f"got {rules(f)}")
+        check_scan("onSnapshot without unsubscribe flagged", d,
+                   lambda f: "unsubscribed-realtime-listener" in rules(f))
         d = base / "lis2"; write(d, "Live.tsx", LISTENER_GOOD)
-        _, f = run_scan(d)
-        check("onSnapshot with unsubscribe is silent",
-              "unsubscribed-realtime-listener" not in rules(f), f"got {rules(f)}")
+        check_scan("onSnapshot with unsubscribe is silent", d,
+                   lambda f: "unsubscribed-realtime-listener" not in rules(f))
 
         # 11. --fail-on semantics: demo fails on CRITICAL, safe passes.
         proc = subprocess.run(
@@ -279,6 +497,99 @@ def main():
             capture_output=True, text=True)
         check("--fail-on CRITICAL exits 0 on protected code", proc.returncode == 0,
               f"exit={proc.returncode}")
+
+        # --- Regression tests for the external-audit fixes ---
+
+        # F5: outgoing Authorization header does NOT protect a route.
+        d = base / "f5"; write(d, "api/chat.ts", ROUTE_OUTGOING_AUTH_HEADER)
+        check_scan("F5 outgoing Authorization header still flagged", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+
+        # F6a: a ratelimit TODO comment in middleware does NOT protect.
+        d = base / "f6a"; write(d, "middleware.ts", MIDDLEWARE_COMMENT_ONLY); write(d, "api/gen.ts", ROUTE_NO_AUTH)
+        check_scan("F6 comment-only middleware does not suppress route finding", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+
+        # F6b: real auth middleware whose matcher excludes /api does NOT protect.
+        d = base / "f6b"; write(d, "middleware.ts", MIDDLEWARE_MATCHER_PAGES_ONLY); write(d, "api/gen.ts", ROUTE_NO_AUTH)
+        check_scan("F6 matcher excluding /api does not suppress route finding", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+
+        # F6c: real auth middleware whose matcher covers /api DOES protect.
+        d = base / "f6c"; write(d, "middleware.ts", MIDDLEWARE_MATCHER_API); write(d, "api/gen.ts", ROUTE_NO_AUTH)
+        check_scan("F6 matcher covering /api suppresses route finding", d,
+                   lambda f: "unprotected-paid-api-route" not in rules(f))
+
+        # F4: inline suppression on the line above silences that rule only.
+        d = base / "f4a"; write(d, "api/chat.ts", SUPPRESSED_ROUTE)
+        check_scan("F4 inline suppression silences the named rule", d,
+                   lambda f: "unprotected-paid-api-route" not in rules(f))
+        d = base / "f4b"; write(d, "api/chat.ts", WRONG_RULE_SUPPRESSION)
+        check_scan("F4 suppression for another rule does not silence this rule", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+
+        # M1: scanning a single file returns its findings.
+        d = base / "m1"; write(d, "api/chat.ts", ROUTE_NO_AUTH)
+        check_scan("M1 single-file scan returns findings", d / "api/chat.ts",
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+
+        # M2/M5-adjacent: a block comment cannot fake an LLM token cap.
+        d = base / "m2"; write(d, "api/chat.ts", COMMENTED_GUARD)
+        check_scan("M2 block-comment max_tokens does not suppress token-cap rule", d,
+                   lambda f: "missing-llm-max-tokens" in rules(f))
+
+        # Rule 2 positive, exactly once for a multi-line chain (M6).
+        d = base / "r2a"; write(d, "load.ts", SUPABASE_BAD_MULTILINE)
+        check_scan("Rule 2 multi-line Supabase chain flagged exactly once", d,
+                   lambda f: len([x for x in f if x["rule"] == "unbounded-supabase-select"]) == 1)
+        # Rule 2: mutation .insert(...).select() is not an unbounded read.
+        d = base / "r2b"; write(d, "create.ts", SUPABASE_MUTATION)
+        check_scan("Rule 2 mutation select() is not flagged", d,
+                   lambda f: "unbounded-supabase-select" not in rules(f))
+
+        # Rule 12 positive; file.size cap recognised; bare "upload" word silent (M10).
+        d = base / "r12a"; write(d, "api/upload.ts", UPLOAD_NO_CAP)
+        check_scan("Rule 12 upload without size cap flagged", d,
+                   lambda f: "unbounded-upload-size" in rules(f))
+        d = base / "r12b"; write(d, "api/upload.ts", UPLOAD_WITH_SIZE_CHECK)
+        check_scan("Rule 12 file.size check counts as a size cap", d,
+                   lambda f: "unbounded-upload-size" not in rules(f))
+        d = base / "r12c"; write(d, "api/presign.ts", UPLOAD_WORD_ONLY)
+        check_scan("Rule 12 presigned-URL endpoint is not flagged", d,
+                   lambda f: "unbounded-upload-size" not in rules(f))
+
+        # M3: a worker loop with sleep is bounded, not CRITICAL.
+        d = base / "m3"; write(d, "worker.py", WORKER_WITH_SLEEP)
+        check_scan("M3 while-True worker with sleep is not flagged", d,
+                   lambda f: "infinite-loop-network-call" not in rules(f))
+
+        # M4: onDocumentCreated write is not a recursive trigger; a
+        # before/after change-detection guard counts as a guard.
+        d = base / "m4a"; write(d, "functions/triggers.ts", TRIGGER_CREATED)
+        check_scan("M4 onDocumentCreated write is not flagged", d,
+                   lambda f: "recursive-trigger-self-write" not in rules(f))
+        d = base / "m4b"; write(d, "functions/triggers.ts", TRIGGER_CHANGE_GUARD)
+        check_scan("M4 before/after change guard is recognised", d,
+                   lambda f: "recursive-trigger-self-write" not in rules(f))
+
+        # M5: an authenticated GET route gets no public-cache finding.
+        d = base / "m5"; write(d, "api/me.ts", GET_AUTHENTICATED)
+        check_scan("M5 authenticated GET route is exempt from cache rule", d,
+                   lambda f: "missing-cache-control" not in rules(f))
+
+        # M8: useEffect(fn, []) has a dependency array; a safe 60s
+        # interval containing slice(0, 10) is not aggressive polling.
+        d = base / "m8a"; write(d, "C.tsx", EFFECT_FN_WITH_DEPS)
+        check_scan("M8 useEffect(fn, []) is not flagged", d,
+                   lambda f: "useeffect-missing-deps-network" not in rules(f))
+        d = base / "m8b"; write(d, "C.tsx", INTERVAL_SAFE_WITH_SLICE)
+        check_scan("M8 safe interval with slice(0, 10) is not flagged", d,
+                   lambda f: "aggressive-polling-interval" not in rules(f))
+
+        # M9: an Express route calling a paid SDK is detected.
+        d = base / "m9"; write(d, "server.ts", EXPRESS_ROUTE)
+        check_scan("M9 Express paid route is flagged", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
 
     failed = [r for r in RESULTS if not r[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} tests passed")

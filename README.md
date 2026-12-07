@@ -2,7 +2,7 @@
 
 > Catch wallet-draining cloud, database, and AI API bugs **before** you deploy.
 
-Works out of the box with **Gemini**, **Claude (Claude Code & Claude.ai)**, and **Muse AI** using the open `SKILL.md` Agent Skills standard—plus a zero-dependency Python scanner and GitHub Actions workflow.
+For local agent tools that load `SKILL.md` skills from a folder — **Claude Code**, **Gemini CLI**, and **Muse AI** — plus a zero-dependency Python scanner (Python 3.9 or newer) and a buyer-ready GitHub Actions workflow you copy into your own repository. Web chat interfaces such as Claude.ai do not load skills from a local folder; with those, paste `SKILL.md` and `references/risk-patterns.md` into the conversation as instructions and run the scanner yourself from a terminal (see Option 3).
 
 ---
 
@@ -30,7 +30,7 @@ bill-shock-guard/
 ├── .gitignore
 ├── .github/
 │   └── workflows/
-│       └── bill-shock-guard.yml
+│       └── bill-shock-guard.yml   (template: copy into your own repo)
 ├── tests/
 │   └── run_tests.py
 ├── examples/
@@ -51,59 +51,88 @@ bill-shock-guard/
 
 ## Quick Install
 
-### Option 1: Skills CLI (Cross-Agent)
-```bash
-npx skills add lytoos7/bill-shock-guard
-```
+Bill-Shock Guard is a paid product. Install it from the package you purchased — there is no public download command, and the purchased package is licensed to you under the terms in `LICENSE`.
 
-### Option 2: Manual Installation
-Copy `skills/bill-shock-guard/` into your agent's skills directory:
+### Option 1: Install from your purchased package
+Unzip the package you received after purchase, then copy its `skills/bill-shock-guard/` folder into your agent's skills directory:
 
 - **Claude Code:** `.claude/skills/bill-shock-guard/` (project) or `~/.claude/skills/bill-shock-guard/` (global)
-- **Gemini / Gemini CLI:** `.gemini/skills/bill-shock-guard/` (project) or `~/.gemini/skills/bill-shock-guard/` (global)
+- **Gemini CLI:** `.gemini/skills/bill-shock-guard/` (project) or `~/.gemini/skills/bill-shock-guard/` (global)
 - **Muse AI / Open Agent Standard:** `.agents/skills/bill-shock-guard/`
 
+### Option 2: Web chat interfaces (Claude.ai, Gemini web)
+These interfaces cannot load a skill from a local folder. Open `skills/bill-shock-guard/SKILL.md` and `skills/bill-shock-guard/references/risk-patterns.md`, paste their contents into your conversation as instructions, and run the standalone scanner (Option 3) yourself for the deterministic checks.
+
 ### Option 3: Standalone CLI Scanner (Zero Dependencies)
-Test it immediately on the included vulnerable demo folder:
+Requires Python 3.9 or newer. On Windows, if `python3` opens the Microsoft Store or is not recognised, use `py -3` (or `python`) in place of `python3`, and quote any path that contains spaces.
+
+Test it immediately on the included vulnerable demo folder (run from the unzipped package root):
 
 ```bash
-python3 skills/bill-shock-guard/scripts/scan_bill_risks.py examples/vulnerable-demo
+python3 "skills/bill-shock-guard/scripts/scan_bill_risks.py" examples/vulnerable-demo
 ```
 
-For CI/CD pipelines (exits with status code `1` on `CRITICAL` findings):
+Scan your own project by pointing the scanner at your project folder. Use the scanner path that matches where you installed the skill — for example, from your project root after a Claude Code install:
 
 ```bash
-python3 skills/bill-shock-guard/scripts/scan_bill_risks.py ./src --fail-on CRITICAL
+python3 ".claude/skills/bill-shock-guard/scripts/scan_bill_risks.py" . --fail-on CRITICAL
 ```
 
 Ignore specific folders or export JSON:
 
 ```bash
-python3 skills/bill-shock-guard/scripts/scan_bill_risks.py . --ignore examples/vulnerable-demo --json
+python3 ".claude/skills/bill-shock-guard/scripts/scan_bill_risks.py" . --ignore examples/vulnerable-demo --json
 ```
+
+Scanning a single file works too:
+
+```bash
+python3 ".claude/skills/bill-shock-guard/scripts/scan_bill_risks.py" src/api/chat.ts
+```
+
+### GitHub Actions
+Copy `.github/workflows/bill-shock-guard.yml` from this package into your repository's `.github/workflows/` folder. The workflow finds the scanner wherever the skill is installed in your repo, comments once per pull request (updating its earlier comment on new pushes), skips commenting on fork PRs (whose tokens are read-only), and fails the job on CRITICAL findings. A scanner error (exit code 2) is reported as a scanner failure, never as a findings comment.
+
+---
+
+## Suppressing a Finding
+
+The scanner is heuristic, so a finding can occasionally be a false positive in your context. Silence exactly that finding with a comment on the flagged line, or on the line directly above it:
+
+```ts
+// bill-shock-guard: ignore unprotected-paid-api-route
+export async function POST(req: Request) { /* ... */ }
+```
+
+Leave the rule name off (`bill-shock-guard: ignore`) to suppress every rule on that line. To disable a rule for an entire scan, pass `--disable-rule <rule-id>` (repeatable). Prefer the inline comment: it keeps the decision visible in code review.
 
 ---
 
 ## Scanner Rules & Self-Tests
 
-The scanner ships **12 deterministic rules**: unbounded Firestore `getDocs`, unbounded Supabase selects, `useEffect` network loops, sub-5s polling, missing LLM token caps, unprotected paid API routes, while-true network loops, unguarded Firestore trigger writes, unsubscribed realtime listeners, retry storms without backoff, GET routes without `Cache-Control`, and upload handlers without size caps.
+The scanner ships **12 deterministic rules**: unbounded Firestore `getDocs`, unbounded Supabase selects, `useEffect` network loops, sub-5s polling, missing LLM token caps, unprotected paid API routes, while-true network loops, unguarded Firestore trigger writes, unsubscribed realtime listeners, retry storms without backoff, public GET routes without `Cache-Control`, and upload handlers without size caps. Route detection covers Next.js handlers plus Express, Fastify, Hono, FastAPI, Flask, and Laravel route registrations.
 
-Two accuracy notes:
+Accuracy notes:
 
-- **Middleware counts.** If your project has a `middleware.ts` / `middleware.js` that performs auth or rate limiting, the unprotected-route rule stays silent: that protection is real even though it lives outside the route file.
-- **Routes are detected by shape, not just by folder.** A file exporting `GET` / `POST` handlers counts as a route wherever it sits, so scanning a subfolder directly gives the same answer as scanning the project root.
+- **Comments and strings never count.** The scanner strips line comments, block comments, and string/docstring contents before checking, so a `// TODO: add ratelimit` comment or a commented-out `max_tokens` cannot hide a real risk — and commented-out code cannot trigger one.
+- **An outgoing `Authorization` header is not authentication.** A route that sends `Authorization: Bearer ...` to a paid provider is still unprotected until it performs a real inbound auth check (session verification, token verification, `requireAuth`, and similar) or rate limiting.
+- **Middleware counts — with its matcher.** If your project has a `middleware.ts` / `middleware.js` that really performs auth or rate limiting, the unprotected-route rule stays silent, unless the middleware's `matcher` config excludes API routes.
+- **Routes are detected by shape, not just by folder.** A file exporting `GET` / `POST` handlers, or registering a framework route, counts as a route wherever it sits, so scanning a subfolder directly gives the same answer as scanning the project root.
+- **Scanning the package itself:** the test suite's fixtures live inside Python string literals, which the scanner strips, so scanning `.` does not report the fixtures as real findings. If you keep your own intentionally risky samples in a project, exclude them with `--ignore <path>`.
 
 Patterns that need judgement (N+1 query loops, webhook signature checks, unbounded chat history, frontier models used for trivial batch work) are covered by the skill's manual audit layers in `SKILL.md` and `references/risk-patterns.md`, not by the scanner.
 
-Run the scanner's own test suite (14 cases, including the demo's six expected findings):
+Run the scanner's own test suite from the unzipped package root:
 
 ```bash
 python3 tests/run_tests.py
 ```
 
+(On Windows: `py -3 tests/run_tests.py`.)
+
 ---
 
-## Example Prompts (Gemini, Claude, Muse AI)
+## Example Prompts (Claude Code, Gemini CLI, Muse AI)
 
 - *"Run bill-shock-guard on this repo before I deploy to Vercel."*
 - *"Audit my `/api` folder for unexpected AI API or Firebase billing spikes."*
@@ -113,4 +142,4 @@ python3 tests/run_tests.py
 
 ## License
 
-MIT
+Bill-Shock Guard is commercial software. See `LICENSE` for the full terms: you may use it on your own project and keep everything you produce with it, but you may not redistribute, resell, or share the Software itself.

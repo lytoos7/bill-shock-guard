@@ -10,7 +10,7 @@ Audit codebases specifically for **runaway financial risk**, not general code st
 ## Workflow
 
 1. **Run the deterministic scanner first (if shell access is available):**
-   Execute `python3 <this-skill-directory>/scripts/scan_bill_risks.py <target_dir>` to collect candidate hotspots fast (the script lives in this skill's own `scripts/` folder; resolve that folder's actual path first instead of assuming the working directory). If shell access is unavailable, inspect files manually following `references/risk-patterns.md`.
+   Execute `python3 "<this-skill-directory>/scripts/scan_bill_risks.py" <target_dir>` to collect candidate hotspots fast (the script lives in this skill's own `scripts/` folder; resolve that folder's actual path first instead of assuming the working directory, keep the path quoted so installs under directories with spaces work, and on Windows use `py -3` if `python3` is unavailable; Python 3.9+ required). A single file may be passed as `<target_dir>` as well. If shell access is unavailable, inspect files manually following `references/risk-patterns.md`.
 2. **Audit across 5 Cost Layers:**
    - **Layer 1 — Client Loop Traps:** `useEffect` without dependency arrays, unstable object dependencies triggering re-fetches, aggressive `setInterval` polling, or retry loops without exponential backoff and max attempts.
    - **Layer 2 — Unprotected Paid Endpoints:** Public API routes (`/api/*`, Edge/Cloud Functions, webhooks) that invoke paid AI/SMS/Email/Maps APIs without authentication, rate limiting, or payload size limits.
@@ -24,7 +24,9 @@ Audit codebases specifically for **runaway financial risk**, not general code st
 
 ## Scanner Coverage: Automated vs Manual
 
-The scanner automates 12 rules: unbounded `getDocs` and Supabase selects, `useEffect` network loops, sub-5s polling, missing LLM token caps, unprotected paid routes, while-true network loops, unguarded Firestore trigger writes, unsubscribed realtime listeners, retry storms without backoff, GET routes without `Cache-Control`, and upload handlers without size caps. It also respects project middleware: a `middleware.ts` / `middleware.js` performing auth or rate limiting suppresses the unprotected-route rule.
+The scanner automates 12 rules: unbounded `getDocs` and Supabase selects, `useEffect` network loops, sub-5s polling, missing LLM token caps, unprotected paid routes, while-true network loops, unguarded Firestore trigger writes, unsubscribed realtime listeners, retry storms without backoff, public GET routes without `Cache-Control`, and upload handlers without size caps. It also respects project middleware: a `middleware.ts` / `middleware.js` that really performs auth or rate limiting (in code, not in a comment, and with a `matcher` that covers API routes when one is configured) suppresses the unprotected-route rule. An outgoing `Authorization` header sent to a paid provider never counts as authentication. Route detection covers Next.js handlers and Express, Fastify, Hono, FastAPI, Flask, and Laravel route registrations.
+
+A confirmed false positive can be silenced at exactly one line with a comment on the flagged line or the line above it — `// bill-shock-guard: ignore <rule-id>` (omit the rule id to suppress every rule on that line) — or for a whole scan with `--disable-rule <rule-id>`. Mention any suppression you rely on in the report.
 
 Everything else in the 5 layers is a **manual** audit item for you, guided by `references/risk-patterns.md`: N+1 query loops, webhook signature verification, unbounded chat history growth, unstable `useEffect` dependencies, frontier models used for trivial batch work, and media generated per page load instead of cached. Never present a manual-layer pattern as scanner-detected, and never claim a clean scanner run means those patterns are absent.
 
@@ -33,8 +35,8 @@ Everything else in the 5 layers is a **manual** audit item for you, guided by `r
 | Severity | Trigger Condition | Example |
 |---|---|---|
 | **CRITICAL** | Unbounded automated spend or public abuse vector (can burn $100+ overnight) | Unprotected `/api/chat` route, `onDocumentUpdated` self-write loop, `useEffect` infinite paid API loop |
-| **HIGH** | Spend scales quadratically or linearly with traffic/history without caps | Full chat history sent without truncation, `getDocs(collection())` without `.limit()`, missing `max_tokens` |
-| **MEDIUM** | Inefficient spend that compounds gradually at scale | Missing CDN `Cache-Control` headers, `SELECT *` fetching unused blobs, polling under 5s instead of webhooks |
+| **HIGH** | Spend scales quadratically or linearly with traffic/history without caps | Full chat history sent without truncation, `getDocs(collection())` without `.limit()`, missing `max_tokens`, network polling under 5s instead of webhooks |
+| **MEDIUM** | Inefficient spend that compounds gradually at scale | Missing `Cache-Control` headers on public GET routes, `SELECT *` fetching unused blobs, upload handlers without a size cap |
 
 ## Required Output Format
 
