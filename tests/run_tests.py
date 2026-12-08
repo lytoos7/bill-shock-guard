@@ -416,6 +416,104 @@ app.post("/chat", async (req, res) => {
 });
 '''
 
+# R2M1: the only paid-provider traces are string literals: the
+# "@fal-ai/client" import specifier and the "fal-ai/flux/dev" model id.
+FAL_ROUTE = '''
+import { fal } from "@fal-ai/client";
+export async function POST(req: Request) {
+  const result = await fal.subscribe("fal-ai/flux/dev", { input: { prompt: "x" } });
+  return Response.json({ result });
+}
+'''
+
+FAL_ROUTE_PROTECTED = '''
+import { fal } from "@fal-ai/client";
+import { getServerSession } from "next-auth";
+export async function POST(req: Request) {
+  const session = await getServerSession();
+  if (!session) return new Response("Unauthorized", { status: 401 });
+  const result = await fal.subscribe("fal-ai/flux/dev", { input: { prompt: "x" } });
+  return Response.json({ result });
+}
+'''
+
+# R2M1: no SDK at all; the provider appears only in the fetch URL.
+RAW_FETCH_ROUTE = '''
+export async function POST(req: Request) {
+  const r = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + process.env.OPENAI_API_KEY },
+    body: JSON.stringify({ model: "gpt-4o", messages: [] }),
+  });
+  return Response.json(await r.json());
+}
+'''
+
+# R2M3: "delimiter" / "csvDelimiter" are not rate limiters.
+DELIMITER_ROUTE = '''
+import OpenAI from "openai";
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+const delimiter = ',';
+const csvDelimiter = ';';
+export async function POST(req: Request) {
+  const r = await openai.chat.completions.create({ model: "gpt-4o", messages: [], max_tokens: 10 });
+  return Response.json({ ok: true });
+}
+'''
+
+# R2M4: an explicit content-length cap is a real upload size cap.
+UPLOAD_CONTENT_LENGTH = '''
+export async function POST(req: Request) {
+  const len = Number(req.headers.get("content-length") ?? 0);
+  if (len > 5_000_000) return new Response("Too large", { status: 413 });
+  const form = await req.formData();
+  const file = form.get("file");
+  await saveToStorage(file);
+  return Response.json({ ok: true });
+}
+'''
+
+# R2M5: Pages Router default-export handler; the ONLY route signal is
+# the `api` folder segment, which a single-file scan used to drop.
+PAGES_ROUTER_FILE = '''
+import OpenAI from "openai";
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+export default async function handler(req: any, res: any) {
+  const r = await openai.chat.completions.create({ model: "gpt-4o", messages: [], max_tokens: 10 });
+  res.status(200).json({ ok: true });
+}
+'''
+
+# R2M2a: real auth, but a single-string matcher limited to pages.
+MIDDLEWARE_MATCHER_SINGLE_STRING = '''
+import { getServerSession } from "next-auth";
+export async function middleware(req: Request) {
+  const session = await getServerSession();
+  if (!session) return new Response("Unauthorized", { status: 401 });
+}
+export const config = { matcher: "/dashboard/:path*" };
+'''
+
+# R2M2b: real auth, but the Clerk catch-all's lookahead excludes api.
+MIDDLEWARE_MATCHER_CLERK = '''
+import { getServerSession } from "next-auth";
+export async function middleware(req: Request) {
+  const session = await getServerSession();
+  if (!session) return new Response("Unauthorized", { status: 401 });
+}
+export const config = { matcher: ["/((?!_next|[^?]*\\\\.(?:png|jpg)|api).*)"] };
+'''
+
+# R2M2c: real auth, matcher alternation group covers api.
+MIDDLEWARE_MATCHER_GROUP = '''
+import { getServerSession } from "next-auth";
+export async function middleware(req: Request) {
+  const session = await getServerSession();
+  if (!session) return new Response("Unauthorized", { status: 401 });
+}
+export const config = { matcher: ["/(api|trpc)(.*)"] };
+'''
+
 
 def main():
     # 1. The shipped demo yields exactly the six documented findings.
@@ -589,6 +687,49 @@ def main():
         # M9: an Express route calling a paid SDK is detected.
         d = base / "m9"; write(d, "server.ts", EXPRESS_ROUTE)
         check_scan("M9 Express paid route is flagged", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+
+        # --- Regression tests for the round-2 re-audit fixes ---
+
+        # R2M1: paid providers visible only inside string literals
+        # (import specifier / model id / endpoint URL) are detected.
+        d = base / "r2m1a"; write(d, "api/gen.ts", FAL_ROUTE)
+        check_scan("R2M1 fal route detected via string-literal SDK traces", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+        d = base / "r2m1b"; write(d, "api/chat.ts", RAW_FETCH_ROUTE)
+        check_scan("R2M1 raw-fetch route to a paid endpoint is flagged", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+        d = base / "r2m1c"; write(d, "api/gen.ts", FAL_ROUTE_PROTECTED)
+        check_scan("R2M1 protected fal route stays silent", d,
+                   lambda f: "unprotected-paid-api-route" not in rules(f))
+
+        # R2M2: matcher parsing — single-string pages matcher and the
+        # Clerk lookahead that excludes api do NOT protect; an
+        # alternation group covering api DOES.
+        d = base / "r2m2a"; write(d, "middleware.ts", MIDDLEWARE_MATCHER_SINGLE_STRING); write(d, "api/gen.ts", ROUTE_NO_AUTH)
+        check_scan("R2M2 single-string pages matcher does not suppress route finding", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+        d = base / "r2m2b"; write(d, "middleware.ts", MIDDLEWARE_MATCHER_CLERK); write(d, "api/gen.ts", ROUTE_NO_AUTH)
+        check_scan("R2M2 Clerk matcher excluding api does not suppress route finding", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+        d = base / "r2m2c"; write(d, "middleware.ts", MIDDLEWARE_MATCHER_GROUP); write(d, "api/gen.ts", ROUTE_NO_AUTH)
+        check_scan("R2M2 matcher group covering api suppresses route finding", d,
+                   lambda f: "unprotected-paid-api-route" not in rules(f))
+
+        # R2M3: the word "delimiter" is not a rate limiter.
+        d = base / "r2m3"; write(d, "api/chat.ts", DELIMITER_ROUTE)
+        check_scan("R2M3 delimiter variables do not suppress route finding", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+
+        # R2M4: an explicit content-length check counts as an upload cap.
+        d = base / "r2m4"; write(d, "api/upload.ts", UPLOAD_CONTENT_LENGTH)
+        check_scan("R2M4 content-length check counts as an upload size cap", d,
+                   lambda f: "unbounded-upload-size" not in rules(f))
+
+        # R2M5: single-file scan of a Pages Router file keeps the api
+        # path segment, so the route rule still fires.
+        d = base / "r2m5"; write(d, "pages/api/chat.ts", PAGES_ROUTER_FILE)
+        check_scan("R2M5 single-file Pages Router scan keeps api segment", d / "pages/api/chat.ts",
                    lambda f: "unprotected-paid-api-route" in rules(f))
 
     failed = [r for r in RESULTS if not r[1]]

@@ -8,8 +8,16 @@ under the terms below.
 
 WHAT YOU MAY DO
 
-- Install, customize, and use the Software on your own computers for
-  one project, personal or commercial.
+- Install, customize, and use the Software on your own computers.
+  One license covers one buyer (an individual or a single company)
+  using the Software on that buyer's own projects, personal or
+  commercial. Redistribution or resale of the Software itself is
+  prohibited (see WHAT YOU MAY NOT DO below).
+- Copy the Software into repositories you own for your own use — for
+  example to run the included GitHub Actions workflow — provided
+  those repositories are kept private. Making the Software publicly
+  available, in a public repository or anywhere else, counts as
+  redistribution and is not permitted.
 - Publish, monetize, and sell the work products you create with the
   Software (videos, reports, configurations, and other deliverables).
   They are fully yours; no royalty or attribution is owed.
@@ -38,4 +46,6 @@ DAMAGES, OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT,
 OR OTHERWISE, ARISING FROM, OUT OF, OR IN CONNECTION WITH THE SOFTWARE
 OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-Questions about licensing or multi-project use: contact Lytoos.
+Questions about licensing: contact Lytoos through the seller page
+where you purchased this product, or via GitHub:
+https://github.com/lytoos7

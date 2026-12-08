@@ -4,6 +4,19 @@ All notable changes to Bill-Shock Guard are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.2] - 2026-12-08
+
+### Fixed
+- Unprotected-route rule no longer blind to string literals: paid providers whose only traces are an import specifier (`@fal-ai/client`), a model id (`fal-ai/flux/dev`), or an endpoint URL (a raw `fetch` to `api.openai.com`) are now detected. The auth/rate-limit check still runs on fully stripped code, so protection must be real code.
+- Next.js middleware matcher parsing rewritten: single-string matchers are honoured, brackets inside string literals no longer truncate the entry list, a Clerk-style negative-lookahead catch-all that excludes `api` no longer counts as protecting `/api`, and an alternation group such as `/(api|trpc)(.*)` now correctly counts as covering it.
+- The word "delimiter" (and `csvDelimiter`) no longer counts as a rate limiter; the bare `limiter` token now requires a non-letter boundary.
+- Upload rule: an explicit `content-length` size check now counts as a cap (the header name is a string literal and was invisible to the stripped-code search).
+- Single-file scans keep the file's folder segments, so scanning `pages/api/chat.ts` directly no longer disables the route rules for Pages Router files.
+- Licensing: the license now states the per-buyer scope (one buyer, that buyer's own projects) with real contact channels (seller page and GitHub), and explicitly permits copying the Software into the buyer's own private repositories — for example to run the included GitHub Actions workflow — while public redistribution stays prohibited. The README's GitHub Actions section now warns buyers to keep such repositories private.
+
+### Added
+- Nine regression tests for the round-2 re-audit findings (43 self-tests total).
+
 ## [1.1.1] - 2026-12-07
 
 ### Added

@@ -93,6 +93,8 @@ python3 ".claude/skills/bill-shock-guard/scripts/scan_bill_risks.py" src/api/cha
 ### GitHub Actions
 Copy `.github/workflows/bill-shock-guard.yml` from this package into your repository's `.github/workflows/` folder. The workflow finds the scanner wherever the skill is installed in your repo, comments once per pull request (updating its earlier comment on new pushes), skips commenting on fork PRs (whose tokens are read-only), and fails the job on CRITICAL findings. A scanner error (exit code 2) is reported as a scanner failure, never as a findings comment.
 
+**Keep that repository private.** Copying the workflow also copies part of the Software into your repo, and the license (see `LICENSE`) permits that only in repositories you keep private — it does not permit making the Software publicly available, so do not add the workflow or the skill to a public repository.
+
 Note for this product repository itself: the workflow excludes `examples/vulnerable-demo/` from its own CI gate when that folder is present. That demo is intentionally vulnerable — it exists to demonstrate detection and serves as the self-test fixture — so its expected CRITICAL findings must not fail the product's CI. The exclusion is limited to that folder, the CRITICAL failure threshold is unchanged, and scanning the demo directly (as shown above) still reports every risk.
 
 ---
@@ -144,4 +146,6 @@ python3 tests/run_tests.py
 
 ## License
 
-Bill-Shock Guard is commercial software. See `LICENSE` for the full terms: you may use it on your own project and keep everything you produce with it, but you may not redistribute, resell, or share the Software itself.
+Bill-Shock Guard is a commercial product by Lytoos, distributed under the license in `LICENSE`: one license covers one buyer (an individual or a single company) who may install, customize, and use it on that buyer's own projects, personal or commercial, and everything they produce with it is fully theirs. Redistribution or resale of the Software itself is not permitted.
+
+Questions about licensing: contact Lytoos through the seller page where you purchased this product, or via GitHub: https://github.com/lytoos7.

@@ -64,8 +64,11 @@ PAID_SDK_RE = re.compile(
 # Real server-side protection only. Deliberately absent: the bare word
 # "Authorization". Sending an Authorization header to a paid provider is
 # an outgoing credential, not an inbound auth check (audit finding F5).
+# The bare token "limiter" needs a non-letter boundary: without one it
+# matched ordinary words such as "delimiter" / "csvDelimiter" and
+# silenced rule 6 on unprotected routes (round-2 audit finding M3).
 AUTH_OR_LIMIT_RE = re.compile(
-    r"(ratelimit|rate_limit|rateLimiter|limiter|upstash|arcjet|"
+    r"(ratelimit|rate_limit|rateLimiter|(?<![A-Za-z])limiter\b|upstash|arcjet|"
     r"getServerSession|verifyIdToken|verifySessionToken|verifySession|"
     r"requireAuth|requireAuthentication|checkAuth|isAuthenticated|"
     r"currentUser|getSession\s*\(|auth\s*\(\s*\)|clerkMiddleware|"
@@ -344,6 +347,107 @@ def strip_comments_keep_strings(text: str, is_python: bool = False) -> str:
     return "".join(out)
 
 
+def _extract_matcher_entries(uncommented: str):
+    """Return the string entries of a Next.js `matcher` config, or None.
+
+    The matcher value may be a single string or an array of strings.
+    The array is scanned with string awareness: a `]` inside a string
+    literal (for example the `[^?]` character class in a Clerk
+    matcher) must not end the array early, and a single-string matcher
+    (`matcher: "/dashboard/:path*"`) has no brackets at all. The old
+    `[^\\]]*` regex got both wrong (round-2 audit finding M2).
+    """
+    m = re.search(r"matcher\s*[:=]\s*", uncommented)
+    if not m:
+        return None
+    i = m.end()
+    while i < len(uncommented) and uncommented[i] in " \t\r\n":
+        i += 1
+    if i >= len(uncommented):
+        return None
+    if uncommented[i] in "\"'`":
+        quote = uncommented[i]
+        j = i + 1
+        while j < len(uncommented):
+            if uncommented[j] == "\\":
+                j += 2
+                continue
+            if uncommented[j] == quote:
+                break
+            j += 1
+        return [uncommented[i + 1:j]]
+    if uncommented[i] != "[":
+        return None
+    depth = 0
+    state = None
+    j = i
+    while j < len(uncommented):
+        ch = uncommented[j]
+        if state:
+            if ch == "\\":
+                j += 2
+                continue
+            if ch == state:
+                state = None
+        elif ch in "\"'`":
+            state = ch
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                break
+        j += 1
+    array_text = uncommented[i:j + 1]
+    entries = []
+    for sm in re.finditer(
+            r'"((?:\\.|[^"\\])*)"|\'((?:\\.|[^\'\\])*)\'|`((?:\\.|[^`\\])*)`',
+            array_text):
+        entries.append(next(g for g in sm.groups() if g is not None))
+    return entries
+
+
+def _split_alternatives(group: str):
+    """Split a regex alternation group on top-level `|` only."""
+    parts, depth, cur = [], 0, []
+    for ch in group:
+        if ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        if ch == "|" and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    parts.append("".join(cur))
+    return parts
+
+
+def _matcher_entry_covers_api(entry: str) -> bool:
+    e = entry.strip()
+    if not e:
+        return False
+    # Negative-lookahead catch-all, e.g. Clerk's
+    # "/((?!_next|[^?]*\\.(?:png|jpg)|api).*)": it covers everything
+    # EXCEPT the alternatives inside the lookahead, so when `api` is
+    # one of those alternatives the matcher does NOT protect /api.
+    lookahead = re.match(r"^/\(\(\?!(.*)\)\.\*\)$", e, re.DOTALL)
+    if lookahead:
+        alternatives = _split_alternatives(lookahead.group(1))
+        return not any(
+            alt.strip() == "api" or alt.strip().startswith("api/")
+            or alt.strip().startswith("api:")
+            for alt in alternatives
+        )
+    # Root catch-alls ("/:path*", "/(.*)") cover /api too.
+    if re.match(r"^/(:path\*|\(\.\*\)|\(\.\+\))", e):
+        return True
+    # An explicit api segment, or an alternation group containing api
+    # such as "/(api|trpc)(.*)".
+    return bool(re.search(r"(^|/|\()api(/|$|\||\)|:|\.)", e))
+
+
 def middleware_protects_api_routes(text: str, is_python: bool) -> bool:
     """True only if a middleware file really guards API routes.
 
@@ -360,21 +464,10 @@ def middleware_protects_api_routes(text: str, is_python: bool) -> bool:
     if "matcher" not in code:
         return True
     uncommented = strip_comments_keep_strings(text, is_python=is_python)
-    matcher = re.search(r"matcher\s*[:=]\s*\[([^\]]*)\]", uncommented, re.DOTALL)
-    if matcher:
-        entries = [e.strip().strip("\"'` ") for e in matcher.group(1).split(",")]
-        for entry in entries:
-            if re.search(r"(^|/)api(/|$|:|\.)", entry):
-                return True
-            # Root catch-alls: "/:path*", "/(.*)", "/((?!...).*)" — the
-            # last form covers /api unless its lookahead excludes it.
-            if re.match(r"^/(:|\(\.\*\)|\(\.\+\))", entry):
-                return True
-            if entry.startswith("/((?!"):
-                if "api" not in entry.split(")", 1)[0]:
-                    return True
-        return False
-    return True
+    entries = _extract_matcher_entries(uncommented)
+    if entries is None:
+        return True
+    return any(_matcher_entry_covers_api(entry) for entry in entries)
 
 
 def scan_file(fpath: Path, root: Path, text: str, project_guards: dict,
@@ -384,6 +477,13 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict,
     is_python = fpath.suffix.lower() == ".py"
     raw_lines = text.splitlines()
     code_text = strip_code(text, is_python=is_python)
+    # Comments removed but string contents kept. A few signals live
+    # only inside string literals (paid-SDK import specifiers and
+    # endpoint URLs, the "content-length" / "Cache-Control" header
+    # names); those rules consult this view as well. Comments are
+    # removed here too, so commented-out code can neither trigger nor
+    # suppress a rule through this view either.
+    uncommented = strip_comments_keep_strings(text, is_python=is_python)
     code_lines = code_text.splitlines()
     while len(code_lines) < len(raw_lines):
         code_lines.append("")
@@ -416,6 +516,14 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict,
     # lookalikes such as helper_functions/ no longer count.
     norm_path = rel_path.lower()
     path_segments = [seg for seg in re.split(r"[/\\]", norm_path) if seg]
+    if not root.is_dir():
+        # Single-file scan: rel_path is just the file name, which drops
+        # the `api` segment of e.g. pages/api/chat.ts and silently
+        # disabled the route rules for Pages Router files whose only
+        # route signal is their folder (round-2 audit finding M5).
+        # Detect segments from the file's full path; the reported file
+        # name stays rel_path.
+        path_segments = [seg.lower() for seg in fpath.parts if seg not in ("", "/")]
     is_api_route = (
         "api" in path_segments
         or fpath.name.lower().startswith("route.")
@@ -506,9 +614,17 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict,
                     i, "LLM generation call without explicit max_tokens / maxOutputTokens cap.")
 
     # 6. API route calling paid SDK without visible auth or rate limiting.
+    # The SDK search also runs on the comment-stripped/strings-kept
+    # view: import specifiers ("@fal-ai/client"), model ids
+    # ("fal-ai/flux/dev") and endpoint URLs ("https://api.openai.com/…")
+    # are string literals that strip_code blanks, which used to make
+    # this rule blind to SDK-less raw-fetch routes and to providers
+    # whose only trace is their import path (round-2 audit finding M1).
+    # The auth/limit check stays on fully stripped code: protection
+    # must be real code, never text inside a string.
     if (
         is_api_route
-        and PAID_SDK_RE.search(code_text)
+        and (PAID_SDK_RE.search(code_text) or PAID_SDK_RE.search(uncommented))
         and not AUTH_OR_LIMIT_RE.search(code_text)
         and not project_guards.get("middleware_guard")
     ):
@@ -605,8 +721,8 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict,
     # Next.js `export const revalidate = N` counts as caching.
     if is_api_route and GET_HANDLER_RE.search(code_text) and re.search(r"(NextResponse|Response)", code_text):
         # "Cache-Control" usually appears as a header-name string, so
-        # look for it in comment-stripped text that keeps strings.
-        uncommented = strip_comments_keep_strings(text, is_python=is_python)
+        # it is looked up in the comment-stripped text that keeps
+        # strings (the shared `uncommented` view).
         if (
             not re.search(r"Cache-Control", uncommented, re.IGNORECASE)
             and not re.search(r"\brevalidate\b", code_text)
@@ -629,10 +745,15 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict,
         r"upload\.(?:single|array|fields)\s*\(|UploadFile|FileInterceptor)",
         code_text)
     if is_api_route and upload_match:
+        # "content-length" is a header-name string literal, invisible
+        # in stripped code, so it is looked up in the strings-kept view
+        # (round-2 audit finding M4); the other cap signals are code
+        # identifiers and stay on stripped code.
         has_cap = re.search(
-            r"(maxFileSize|MAX_FILE|fileSize|sizeLimit|content-length|"
+            r"(maxFileSize|MAX_FILE|fileSize|sizeLimit|"
             r"\.size\s*[><]=?\s*\d|limits\s*:)",
-            code_text, re.IGNORECASE)
+            code_text, re.IGNORECASE) or re.search(
+            r"content-length", uncommented, re.IGNORECASE)
         if not has_cap:
             add("MEDIUM", "Storage & Egress Leak", "unbounded-upload-size",
                 line_of(upload_match.start()),
