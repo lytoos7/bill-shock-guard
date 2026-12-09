@@ -4,6 +4,20 @@ All notable changes to Bill-Shock Guard are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.5] - 2026-12-09
+
+### Fixed
+- Directory scans now apply the same `api` route-chain break as single-file scans: the check for a generic container folder (`lib`, `utils`, `helpers`, ...) between the `api` segment and the file is shared by both modes (`_api_segment_forms_route`), so scanning a project directory that contains `api/lib/client.ts` no longer misreports that library module as an unprotected paid route. Routes such as `api/chat.ts` and `pages/api/chat.ts` are still detected in both modes.
+- Recursive-trigger rule: the cross-collection exemption now actually engages. Collection names are read from the comments-removed, strings-kept view (per the documented two-view model) instead of the raw line, so a collection named inside a comment can no longer shadow the real write target; and the trigger's collection is read from the line of the actual `onDocumentUpdated(...)` / `onDocumentWritten(...)` call, not from the first mention of the function name, which is usually the import statement and carries no path — previously the exemption silently never fired for imported triggers.
+
+### Changed
+- `--ignore` normalisation extracted into `_normalize_ignore_paths` (behaviour unchanged) so it is unit-testable.
+- Removed an unused variable in `strip_code`.
+- The product-only self-test workflow's header comment now says the buyer workflow never *requires* product-repository files, matching the buyer workflow's own wording.
+
+### Added
+- Nine regression tests for the round-5 maintenance fixes (64 self-tests total): directory-mode route-chain consistency, `--ignore` normalisation in POSIX and Windows forms (unit and end to end), and the recursive-trigger cross-collection exemption including the comment-shadowing case.
+
 ## [1.1.4] - 2026-12-09
 
 ### Fixed

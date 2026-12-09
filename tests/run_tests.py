@@ -594,6 +594,32 @@ export async function middleware(req: Request) {
 export const config = { matcher: ["/(api|trpc)(.*)"] };
 '''
 
+# R5M8a: a trigger that writes to a clearly different collection (an
+# audit log) does not re-trigger itself.
+TRIGGER_OTHER_COLLECTION = '''
+import { onDocumentUpdated } from "firebase-functions/v2/firestore";
+import { getFirestore } from "firebase-admin/firestore";
+
+export const audit = onDocumentUpdated("posts/{id}", async (event) => {
+  const db = getFirestore();
+  await db.collection("auditLogs").add({ at: Date.now() });
+});
+'''
+
+# R5M8b: a comment on the write line names the trigger's own
+# collection BEFORE the real call, which writes elsewhere. Collection
+# names are read from the strings-kept view, so the comment must not
+# shadow the real .collection("auditLogs") call.
+TRIGGER_COMMENT_SHADOW = '''
+import { onDocumentUpdated } from "firebase-functions/v2/firestore";
+import { getFirestore } from "firebase-admin/firestore";
+
+export const audit = onDocumentUpdated("posts/{id}", async (event) => {
+  const db = getFirestore();
+  /* previously wrote back via db.collection("posts") */ await db.collection("auditLogs").add({ at: Date.now() });
+});
+'''
+
 
 def main():
     # 1. The shipped demo yields exactly the six documented findings.
@@ -888,6 +914,57 @@ def main():
         check("R4M6 escaped newline in a triple-quoted string preserves line numbers",
               stripped_tq.count("\n") == tq_src.count("\n")
               and stripped_tq.splitlines()[2].strip() == "y = 1")
+
+        # --- Regression tests for the round-5 maintenance fixes ---
+
+        # R5M1: directory scans apply the same api chain break as
+        # single-file scans: api/lib/client.ts inside a scanned
+        # directory is a library module, while api/chat.ts and
+        # pages/api/chat.ts in a directory are still routes (the
+        # R2M5/R4M8 single-file behaviour must not change either).
+        d = base / "r5m1a"; write(d, "api/lib/client.ts", API_LIB_CLIENT)
+        check_scan("R5M1 directory scan of api/lib library module is not a route", d,
+                   lambda f: "unprotected-paid-api-route" not in rules(f))
+        d = base / "r5m1b"; write(d, "api/chat.ts", PAGES_ROUTER_FILE)
+        check_scan("R5M1 directory scan of api/chat.ts is flagged", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+        d = base / "r5m1c"; write(d, "pages/api/chat.ts", PAGES_ROUTER_FILE)
+        check_scan("R5M1 directory scan of pages/api/chat.ts is flagged", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+
+        # R5M3: --ignore normalisation — the POSIX form
+        # (examples/vulnerable-demo) and the Windows form
+        # (examples\vulnerable-demo\) name the same directory, both
+        # as a unit and end to end through main().
+        normalize = scanner_mod._normalize_ignore_paths
+        check("R5M3 POSIX and Windows --ignore forms normalise identically",
+              normalize(["examples/vulnerable-demo"])
+              == normalize(["examples\\vulnerable-demo\\"])
+              == {"examples/vulnerable-demo"})
+        d = base / "r5m3"; write(d, "examples/vulnerable-demo/api/chat.ts", ROUTE_NO_AUTH)
+        check_scan("R5M3 fixture is flagged without --ignore", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+        try:
+            rc_p, f_posix = run_scan(d, "--ignore", "examples/vulnerable-demo")
+            rc_w, f_win = run_scan(d, "--ignore", "examples\\vulnerable-demo\\")
+            check("R5M3 --ignore excludes the directory in POSIX form",
+                  rc_p == 0 and f_posix == [], f"rc={rc_p} got {rules(f_posix)}")
+            check("R5M3 --ignore excludes the directory in Windows form",
+                  rc_w == 0 and f_win == [], f"rc={rc_w} got {rules(f_win)}")
+        except ScanCrash as exc:
+            check("R5M3 --ignore excludes the directory in POSIX form", False, str(exc))
+            check("R5M3 --ignore excludes the directory in Windows form", False, str(exc))
+
+        # R5M8: rule 8 reads collection names from the strings-kept
+        # view: a write to a different collection is not a self-write,
+        # and a collection named in a comment on the write line cannot
+        # shadow the real write target.
+        d = base / "r5m8a"; write(d, "functions/triggers.ts", TRIGGER_OTHER_COLLECTION)
+        check_scan("R5M8 trigger writing to another collection is not flagged", d,
+                   lambda f: "recursive-trigger-self-write" not in rules(f))
+        d = base / "r5m8b"; write(d, "functions/triggers.ts", TRIGGER_COMMENT_SHADOW)
+        check_scan("R5M8 comment naming the trigger collection does not shadow the real write target", d,
+                   lambda f: "recursive-trigger-self-write" not in rules(f))
 
     failed = [r for r in RESULTS if not r[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} tests passed")

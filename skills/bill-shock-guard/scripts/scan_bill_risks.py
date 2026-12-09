@@ -61,10 +61,27 @@ PAID_SDK_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Generic container folders that break an `api` route chain in a
-# single-file scan: a library module under api/lib/ or api/utils/ is
-# not a route handler just because an ancestor folder is named `api`.
+# Generic container folders that break an `api` route chain: a
+# library module under api/lib/ or api/utils/ is not a route handler
+# just because an ancestor folder is named `api`.
 NON_ROUTE_DIR_SEGMENTS = {"lib", "libs", "utils", "util", "helpers", "common"}
+
+
+def _api_segment_forms_route(dir_segments) -> bool:
+    """True when an `api` folder segment really routes to the file.
+
+    Only the LAST `api` segment matters: it counts as a route segment
+    only when every folder between it and the file is a plausible
+    route folder. A generic container folder (see
+    NON_ROUTE_DIR_SEGMENTS) in between breaks the chain. Shared by
+    single-file and directory scans so both modes judge the same path
+    the same way (round-5 maintenance).
+    """
+    if "api" not in dir_segments:
+        return False
+    last_api = len(dir_segments) - 1 - dir_segments[::-1].index("api")
+    between = dir_segments[last_api + 1:]
+    return not any(seg in NON_ROUTE_DIR_SEGMENTS for seg in between)
 
 # Real server-side protection only. Deliberately absent: the bare word
 # "Authorization". Sending an Authorization header to a paid provider is
@@ -118,7 +135,6 @@ def strip_code(text: str, is_python: bool = False) -> str:
     while i < n:
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
-        nxt2 = text[i + 2] if i + 2 < n else ""
         if state == "line":
             if ch == "\n":
                 state = None
@@ -512,6 +528,9 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict,
     code_lines = code_text.splitlines()
     while len(code_lines) < len(raw_lines):
         code_lines.append("")
+    uncommented_lines = uncommented.splitlines()
+    while len(uncommented_lines) < len(raw_lines):
+        uncommented_lines.append("")
     scan_root = root if root.is_dir() else root.parent
     rel_path = fpath.relative_to(scan_root).as_posix()
     suppressions = parse_suppressions(raw_lines)
@@ -549,21 +568,21 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict,
         # Ancestor folders cannot be trusted wholesale, though: a
         # library module that merely sits somewhere under a folder
         # named `api` (e.g. /work/api/lib/client.ts) is not a route.
-        # The `api` segment therefore only counts when every folder
-        # between it and the file is a plausible route folder — a
-        # generic container such as lib/ or utils/ in between breaks
-        # the chain (round-4 maintenance). The reported file name
+        # The shared chain check (_api_segment_forms_route) decides
+        # whether the `api` segment counts. The reported file name
         # stays rel_path.
         dir_segments = [seg.lower() for seg in fpath.parent.parts
                         if seg not in ("", "/", "\\")]
-        path_segments = [fpath.name.lower()]
-        if "api" in dir_segments:
-            last_api = len(dir_segments) - 1 - dir_segments[::-1].index("api")
-            between = dir_segments[last_api + 1:]
-            if not any(seg in NON_ROUTE_DIR_SEGMENTS for seg in between):
-                path_segments.append("api")
+        api_in_path = _api_segment_forms_route(dir_segments)
+    else:
+        # Directory scan: run the same chain check on the relative
+        # path's folder segments, so api/lib/client.ts is a library
+        # module here too. Before round 5 the chain break only
+        # applied to single-file scans, and the two modes disagreed
+        # on the same file.
+        api_in_path = _api_segment_forms_route(path_segments[:-1])
     is_api_route = (
-        "api" in path_segments
+        api_in_path
         or fpath.name.lower().startswith("route.")
         or bool(HANDLER_EXPORT_RE.search(code_text))
         or bool(FRAMEWORK_ROUTE_RE.search(code_text))
@@ -705,15 +724,23 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict,
                 r"onDocument(?:Updated|Written)\s*\(\s*.", code_text)
             trigger_col = None
             if path_match:
-                raw_path = raw_lines[line_of(trigger_match.start()) - 1]
-                pm = re.search(r"onDocument(?:Updated|Written)\s*\(\s*[\"']([^\"']+)", raw_path)
+                # Collection names are string literals, so they are
+                # read from the strings-kept (uncommented) view, per
+                # the two-view model — never from the raw line, where
+                # a name mentioned inside a comment could shadow the
+                # real call (round-5 maintenance). The line is taken
+                # from path_match (the actual call), not from the
+                # first `onDocument...` mention, which is usually the
+                # import statement and carries no path at all.
+                trigger_line = uncommented_lines[line_of(path_match.start()) - 1]
+                pm = re.search(r"onDocument(?:Updated|Written)\s*\(\s*[\"']([^\"']+)", trigger_line)
                 if pm:
                     trigger_col = pm.group(1).split("/")[0]
             write_window = code_text[max(0, write_match.start() - 200):write_match.start() + 200]
             other = re.findall(r"\.collection\s*\(\s*.", write_window)
             if trigger_col and other:
-                raw_write = raw_lines[line_of(write_match.start()) - 1]
-                cm = re.search(r"\.collection\s*\(\s*[\"']([^\"']+)", raw_write)
+                write_line = uncommented_lines[line_of(write_match.start()) - 1]
+                cm = re.search(r"\.collection\s*\(\s*[\"']([^\"']+)", write_line)
                 if cm and cm.group(1) != trigger_col:
                     writes_other_collection = True
         if write_match and not has_guard and not writes_other_collection:
@@ -798,6 +825,18 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict,
     return findings
 
 
+def _normalize_ignore_paths(ignore_args):
+    """Normalise --ignore values to POSIX-style relative paths.
+
+    Windows separators are converted BEFORE slashes are stripped, so
+    a trailing backslash in `--ignore examples\\demo\\` cannot survive
+    as a trailing "/" after conversion (round-3 audit minor). Both
+    `examples/vulnerable-demo` and `examples\\vulnerable-demo\\`
+    therefore normalise to the same directory path.
+    """
+    return {p.replace("\\", "/").strip("/") for p in ignore_args}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Scan a codebase for bill-shock risks.")
     parser.add_argument("target", nargs="?", default=".", help="Directory or single file to scan")
@@ -828,10 +867,7 @@ def main():
         print(f"Error: Path not found: {root}", file=sys.stderr)
         sys.exit(2)
 
-    # Convert Windows separators BEFORE stripping slashes, so a
-    # trailing backslash in `--ignore examples\demo\` cannot survive
-    # as a trailing "/" after conversion (round-3 audit minor).
-    extra_ignores = {p.replace("\\", "/").strip("/") for p in args.ignore}
+    extra_ignores = _normalize_ignore_paths(args.ignore)
     disabled_rules = frozenset(args.disable_rule)
 
     items = []
