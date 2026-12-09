@@ -11,6 +11,7 @@ suite: run_scan raises, and main() converts that into a failed check
 instead of letting negative assertions pass on an empty result.
 """
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -504,6 +505,38 @@ export async function middleware(req: Request) {
 export const config = { matcher: ["/((?!_next|[^?]*\\\\.(?:png|jpg)|api).*)"] };
 '''
 
+# R3M1a: the module docstring is a SHORT triple-quoted string at the
+# very top of the file, and the only paid-provider trace in the file is
+# a plain comment. Comments must never trigger a rule.
+PY_ROUTE_COMMENT_PROVIDER = '''"""x"""
+# TODO: migrate this endpoint to openai once the budget is approved.
+from flask import Flask, jsonify
+
+app = Flask(__name__)
+
+
+@app.get("/api/chat")
+def chat():
+    return jsonify(ok=True)
+'''
+
+# R3M1b: an EMPTY triple-quoted docstring at the very top, then a
+# comment that merely MENTIONS content-length. A comment must never
+# count as an upload size cap, so the upload rule must still fire.
+PY_UPLOAD_COMMENT_CAP = '''""""""
+# NOTE: content-length is enforced by the proxy in production.
+from flask import Flask, request
+
+app = Flask(__name__)
+
+
+@app.post("/api/upload")
+def upload():
+    f = request.files["file"]
+    f.save("/tmp/" + f.filename)
+    return {"ok": True}
+'''
+
 # R2M2c: real auth, matcher alternation group covers api.
 MIDDLEWARE_MATCHER_GROUP = '''
 import { getServerSession } from "next-auth";
@@ -731,6 +764,44 @@ def main():
         d = base / "r2m5"; write(d, "pages/api/chat.ts", PAGES_ROUTER_FILE)
         check_scan("R2M5 single-file Pages Router scan keeps api segment", d / "pages/api/chat.ts",
                    lambda f: "unprotected-paid-api-route" in rules(f))
+
+        # --- Regression tests for the round-3 re-audit fixes ---
+
+        # R3M1: a short triple-quoted docstring at the very top of a
+        # Python file used to leave the comment stripper stuck inside
+        # the string, so every later comment leaked into the
+        # strings-kept view: a provider named in a comment triggered
+        # the route rule, and a content-length mention in a comment
+        # counted as an upload cap.
+        d = base / "r3m1a"; write(d, "api/chat.py", PY_ROUTE_COMMENT_PROVIDER)
+        check_scan("R3M1 provider named only in a comment after a short docstring is not flagged", d,
+                   lambda f: "unprotected-paid-api-route" not in rules(f))
+        d = base / "r3m1b"; write(d, "api/upload.py", PY_UPLOAD_COMMENT_CAP)
+        check_scan("R3M1 content-length named only in a comment does not count as an upload cap", d,
+                   lambda f: "unbounded-upload-size" in rules(f))
+
+        # R3M1 (unit): the comment stripper itself, on the exact shapes
+        # the round-3 auditor reported: empty and one-character
+        # docstrings at the top of a file, an escaped quote inside the
+        # docstring, and string contents (including a # inside a
+        # string) preserved while real comments are removed.
+        spec = importlib.util.spec_from_file_location("scan_bill_risks", SCANNER)
+        scanner_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(scanner_mod)
+        strip_keep = scanner_mod.strip_comments_keep_strings
+        check("R3M1 empty docstring at top: following comment is stripped",
+              "# content-length" not in strip_keep(
+                  '""""""\n# content-length: 5\nx = 1\n', is_python=True))
+        check("R3M1 one-char docstring at top: following comment is stripped",
+              "# openai" not in strip_keep(
+                  '"""x"""\n# openai\nx = 1\n', is_python=True))
+        esc_src = '"""' + "a" + chr(92) + '"' + '"""' + "  # openai\nx = 1\n"
+        check("R3M1 escaped quote does not close the docstring early",
+              "# openai" not in strip_keep(esc_src, is_python=True))
+        kept = strip_keep('"""doc # inside string"""\nx = 1  # outside\n',
+                          is_python=True)
+        check("R3M1 string contents are kept while comments are stripped",
+              "# inside string" in kept and "# outside" not in kept)
 
     failed = [r for r in RESULTS if not r[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} tests passed")

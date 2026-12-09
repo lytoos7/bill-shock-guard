@@ -1,0 +1,36 @@
+name: Bill-Shock Guard Self-Tests
+
+# Product-repository ONLY: this workflow runs the scanner's own test
+# suite (tests/run_tests.py) and only makes sense inside the
+# Bill-Shock Guard product repository itself. It is NOT part of the
+# buyer template — do not copy it into your own repository. The
+# buyer-ready workflow is bill-shock-guard.yml; it intentionally never
+# references files that only exist in the product repository (the
+# self-test step used to live there behind a hashFiles() check, which
+# would have executed an unrelated tests/run_tests.py in any buyer's
+# repository that happened to contain one — round-3 audit finding
+# R3-M2).
+
+on:
+  pull_request:
+    branches: [ main, master ]
+  push:
+    branches: [ main, master ]
+
+permissions:
+  contents: read
+
+jobs:
+  self-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Run scanner self-tests
+        run: python3 tests/run_tests.py

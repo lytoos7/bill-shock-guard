@@ -299,12 +299,25 @@ def strip_comments_keep_strings(text: str, is_python: bool = False) -> str:
                 i += 1
             continue
         if state in ("'''", '"""'):
-            out.append(ch)
-            if text[i:i + 3] == state and i > 0 and text[i - 1] != "\\":
-                # closing handled below by lookahead on entry; simple check:
-                pass
-            if ch == state[0] and text[i:i + 3] == state and out and len(out) > 3:
+            # Mirror strip_code's triple-quote handling: an escaped
+            # character never takes part in the closing delimiter, and
+            # the delimiter closes the string the moment it appears.
+            # The previous branch gated closing on len(out) > 3 (which
+            # counts list items, not characters) and advanced one char
+            # at a time, so a short docstring at the top of a file never
+            # closed and every later comment leaked into this view
+            # (round-3 audit finding R3-M1).
+            if ch == "\\" and nxt:
+                out.append(ch)
+                out.append(nxt)
+                i += 2
+                continue
+            if text[i:i + 3] == state:
+                out.append(state)
+                i += 3
                 state = None
+                continue
+            out.append(ch)
             i += 1
             continue
         if state in ("'", '"', "`"):

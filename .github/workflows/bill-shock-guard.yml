@@ -116,7 +116,3 @@ jobs:
       - name: Fail if CRITICAL bill-shock risks found
         if: steps.scan.outputs.exit_code == '1'
         run: exit 1
-
-      - name: Run scanner self-tests (product package only)
-        if: hashFiles('tests/run_tests.py') != ''
-        run: python3 tests/run_tests.py

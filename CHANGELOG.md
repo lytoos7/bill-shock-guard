@@ -4,6 +4,15 @@ All notable changes to Bill-Shock Guard are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.3] - 2026-12-09
+
+### Fixed
+- Python comment stripping (`strip_comments_keep_strings`): the triple-quote branch never reliably closed a short docstring at the top of a file (closing was gated on a list-length check and advanced one character at a time, ignoring backslash escapes), so every `#` comment after such a docstring leaked into the strings-kept view — a provider named in a comment could trigger the unprotected-route rule, and a `content-length` or `Cache-Control` mention in a comment could suppress the upload/cache rules. The branch now mirrors `strip_code`: escapes are skipped two characters at a time and the delimiter closes the string as soon as it appears.
+- The buyer-ready GitHub Actions workflow no longer runs the product self-tests: the `tests/run_tests.py` step (previously gated only by a `hashFiles()` existence check, which would have executed an unrelated test file of the same name in a buyer's own repository) moved to a separate product-repository-only workflow, `.github/workflows/self-test.yml`. The buyer template's scan step, its conditional exclusion of the intentionally vulnerable demo folder, and the `--fail-on CRITICAL` threshold are unchanged.
+
+### Added
+- Six regression tests for the round-3 re-audit findings (49 self-tests total).
+
 ## [1.1.2] - 2026-12-08
 
 ### Fixed
