@@ -4,7 +4,7 @@ name: Bill-Shock Guard
 # .github/workflows/ folder. It locates the scanner wherever the
 # purchased skill was installed (for example .claude/skills/,
 # .gemini/skills/, .agents/skills/, or skills/) instead of assuming
-# one fixed layout, and it never references files that only exist in
+# one fixed layout, and it never requires files that only exist in
 # the Bill-Shock Guard product repository.
 
 on:

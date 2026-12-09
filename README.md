@@ -30,7 +30,8 @@ bill-shock-guard/
 ├── .gitignore
 ├── .github/
 │   └── workflows/
-│       └── bill-shock-guard.yml   (template: copy into your own repo)
+│       ├── bill-shock-guard.yml   (template: copy into your own repo)
+│       └── self-test.yml          (product repository only — do NOT copy)
 ├── tests/
 │   └── run_tests.py
 ├── examples/
@@ -118,7 +119,7 @@ The scanner ships **12 deterministic rules**: unbounded Firestore `getDocs`, unb
 
 Accuracy notes:
 
-- **Comments and strings never count.** The scanner strips line comments, block comments, and string/docstring contents before checking, so a `// TODO: add ratelimit` comment or a commented-out `max_tokens` cannot hide a real risk — and commented-out code cannot trigger one.
+- **Comments never count.** Comment text is removed before any check runs, so a `// TODO: add ratelimit` comment cannot hide a real risk — and commented-out code cannot trigger one. Most checks then run on code whose string contents are also stripped, and protection (auth, rate limiting, token caps, size caps) must be real code, never text inside a string. A few signals that only exist inside string literals — paid-SDK import specifiers, model ids, endpoint URLs, and the `content-length` / `Cache-Control` header names — are looked up in a second view with comments removed but strings kept; the auth/limit guard itself is always judged on the fully stripped code.
 - **An outgoing `Authorization` header is not authentication.** A route that sends `Authorization: Bearer ...` to a paid provider is still unprotected until it performs a real inbound auth check (session verification, token verification, `requireAuth`, and similar) or rate limiting.
 - **Middleware counts — with its matcher.** If your project has a `middleware.ts` / `middleware.js` that really performs auth or rate limiting, the unprotected-route rule stays silent, unless the middleware's `matcher` config excludes API routes.
 - **Routes are detected by shape, not just by folder.** A file exporting `GET` / `POST` handlers, or registering a framework route, counts as a route wherever it sits, so scanning a subfolder directly gives the same answer as scanning the project root.

@@ -4,6 +4,23 @@ All notable changes to Bill-Shock Guard are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.4] - 2026-12-09
+
+### Fixed
+- Fal detection gap closed: the paid-SDK pattern now also matches Fal model ids (`fal-ai/...`) and the `fal.run` endpoint host, so an SDK-less raw `fetch` route to `https://queue.fal.run/fal-ai/flux/dev` is flagged by the unprotected-route rule, as the 1.1.2 notes already claimed. Comment-only and non-route mentions stay silent.
+- Single-file scans no longer treat every ancestor folder as route context: the `api` segment only counts when no generic container folder (`lib`, `utils`, `helpers`, ...) sits between it and the file, so scanning a library module such as `/work/api/lib/client.ts` directly no longer misreports it as an API route. Pages Router files (`pages/api/chat.ts`) are still detected.
+- `strip_code` now preserves an escaped newline (line continuation) inside strings instead of blanking it as two spaces, so reported line numbers below such a string no longer shift up by one.
+- `--ignore` paths given in Windows form (for example `examples\demo\`) are normalised correctly: backslashes are converted before slashes are stripped, so a trailing separator can no longer defeat the ignore match.
+- Removed dead code in the recursive-trigger rule (an unused `collection`/`doc` reference scan).
+
+### Documentation
+- README repository structure now lists `.github/workflows/self-test.yml`, labelled product-repository-only (do not copy); the accuracy note now describes the two scanner views precisely (comments never count; guards are judged on fully stripped code; string-literal signals such as import specifiers, model ids, endpoint URLs, and header names are read from the comments-removed, strings-kept view).
+- The buyer workflow's header comment now says it never *requires* product-repository files (the conditional demo-folder check remains, as documented).
+- LICENSE: removed a leftover word from another product's template in the deliverables list.
+
+### Added
+- Six regression tests for the round-4 maintenance fixes (55 self-tests total).
+
 ## [1.1.3] - 2026-12-09
 
 ### Fixed

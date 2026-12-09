@@ -505,6 +505,53 @@ export async function middleware(req: Request) {
 export const config = { matcher: ["/((?!_next|[^?]*\\\\.(?:png|jpg)|api).*)"] };
 '''
 
+# R4M1a: no SDK import at all; the only Fal traces are the
+# queue.fal.run endpoint host and the fal-ai/ model id, both inside
+# string literals. The round-3 regex matched neither, so this raw
+# fetch route slipped past the unprotected-route rule.
+FAL_RUN_RAW_FETCH_ROUTE = '''
+export async function POST(req: Request) {
+  const { prompt } = await req.json();
+  const r = await fetch("https://queue.fal.run/fal-ai/flux/dev", {
+    method: "POST",
+    headers: { Authorization: "Bearer " + process.env.FAL_KEY },
+    body: JSON.stringify({ input: { prompt } }),
+  });
+  return Response.json(await r.json());
+}
+'''
+
+# R4M1b: a Fal model id and endpoint mentioned ONLY in a comment.
+# Comments are removed from both scanner views, so this must stay
+# silent even though the file is an unauthenticated route handler.
+FAL_COMMENT_ONLY_ROUTE = '''
+// TODO: compare quality against fal-ai/flux/dev on queue.fal.run someday.
+export async function POST(req: Request) {
+  return Response.json({ ok: true });
+}
+'''
+
+# R4M1c: Fal traces in a plain helper module with no route signal.
+FAL_NON_ROUTE_HELPER = '''
+export const MODEL_ID = "fal-ai/flux/dev";
+export function describeModel() {
+  return "endpoint: https://queue.fal.run/" + MODEL_ID;
+}
+'''
+
+# R4M8: a library module that merely sits under an ancestor folder
+# named `api`, with a generic container folder (lib/) between that
+# folder and the file. Scanned as a single file it is NOT a route,
+# even though it calls a paid SDK and has no auth.
+API_LIB_CLIENT = '''
+import OpenAI from "openai";
+const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY });
+export async function askAi(prompt: string) {
+  const r = await openai.chat.completions.create({ model: "gpt-4o", messages: [{ role: "user", content: prompt }], max_tokens: 10 });
+  return r.choices[0].message.content;
+}
+'''
+
 # R3M1a: the module docstring is a SHORT triple-quoted string at the
 # very top of the file, and the only paid-provider trace in the file is
 # a plain comment. Comments must never trigger a rule.
@@ -780,6 +827,29 @@ def main():
         check_scan("R3M1 content-length named only in a comment does not count as an upload cap", d,
                    lambda f: "unbounded-upload-size" in rules(f))
 
+        # --- Regression tests for the round-4 maintenance fixes ---
+
+        # R4M1: Fal model ids (fal-ai/...) and the fal.run endpoint
+        # host are paid-SDK traces, so a raw-fetch route to
+        # queue.fal.run is flagged; comment-only and non-route
+        # mentions stay silent.
+        d = base / "r4m1a"; write(d, "api/gen.ts", FAL_RUN_RAW_FETCH_ROUTE)
+        check_scan("R4M1 raw-fetch route to queue.fal.run is flagged", d,
+                   lambda f: "unprotected-paid-api-route" in rules(f))
+        d = base / "r4m1b"; write(d, "api/gen.ts", FAL_COMMENT_ONLY_ROUTE)
+        check_scan("R4M1 Fal named only in a comment is not flagged", d,
+                   lambda f: "unprotected-paid-api-route" not in rules(f))
+        d = base / "r4m1c"; write(d, "lib/models.ts", FAL_NON_ROUTE_HELPER)
+        check_scan("R4M1 Fal traces in a non-route helper are not flagged", d,
+                   lambda f: "unprotected-paid-api-route" not in rules(f))
+
+        # R4M8: single-file scan of a library module under an
+        # api/lib/ ancestor chain is not treated as an API route.
+        d = base / "r4m8"; write(d, "work/api/lib/client.ts", API_LIB_CLIENT)
+        check_scan("R4M8 single-file api/lib library module is not a route",
+                   d / "work/api/lib/client.ts",
+                   lambda f: "unprotected-paid-api-route" not in rules(f))
+
         # R3M1 (unit): the comment stripper itself, on the exact shapes
         # the round-3 auditor reported: empty and one-character
         # docstrings at the top of a file, an escaped quote inside the
@@ -802,6 +872,22 @@ def main():
                           is_python=True)
         check("R3M1 string contents are kept while comments are stripped",
               "# inside string" in kept and "# outside" not in kept)
+
+        # R4M6 (unit): an escaped newline (line continuation) inside a
+        # string used to be blanked as two spaces by strip_code, which
+        # deleted the line break and shifted every reported line
+        # number below the string up by one.
+        strip = scanner_mod.strip_code
+        cont_src = 'const s = "abc\\\ndef";\nfoo();\n'
+        stripped = strip(cont_src)
+        check("R4M6 escaped newline in a string preserves line numbers",
+              stripped.count("\n") == cont_src.count("\n")
+              and stripped.splitlines()[2].strip() == "foo();")
+        tq_src = 'x = """abc\\\ndef"""\ny = 1\n'
+        stripped_tq = strip(tq_src, is_python=True)
+        check("R4M6 escaped newline in a triple-quoted string preserves line numbers",
+              stripped_tq.count("\n") == tq_src.count("\n")
+              and stripped_tq.splitlines()[2].strip() == "y = 1")
 
     failed = [r for r in RESULTS if not r[1]]
     print(f"\n{len(RESULTS) - len(failed)}/{len(RESULTS)} tests passed")

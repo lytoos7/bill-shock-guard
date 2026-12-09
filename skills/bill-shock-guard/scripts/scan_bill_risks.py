@@ -55,11 +55,16 @@ CODE_EXTENSIONS = {
 
 PAID_SDK_RE = re.compile(
     r"(openai|anthropic|@google/genai|google\.generativeai|replicate|"
-    r"fal\.ai|@fal-ai|elevenlabs|twilio|resend|sendgrid|stripe|"
+    r"fal\.ai|@fal-ai|fal-ai/|fal\.run|elevenlabs|twilio|resend|sendgrid|stripe|"
     r"chat\.completions\.create|messages\.create|generateContent|"
     r"generate_content|generateVideos)",
     re.IGNORECASE,
 )
+
+# Generic container folders that break an `api` route chain in a
+# single-file scan: a library module under api/lib/ or api/utils/ is
+# not a route handler just because an ancestor folder is named `api`.
+NON_ROUTE_DIR_SEGMENTS = {"lib", "libs", "utils", "util", "helpers", "common"}
 
 # Real server-side protection only. Deliberately absent: the bare word
 # "Authorization". Sending an Authorization header to a paid provider is
@@ -133,7 +138,12 @@ def strip_code(text: str, is_python: bool = False) -> str:
             continue
         if state in ("'''", '"""'):
             if ch == "\\":
-                out.append("  " if nxt else " ")
+                # An escaped newline (line continuation) is still a
+                # line break: keep the newline itself so the reported
+                # line numbers below the string do not shift by one
+                # (round-4 maintenance; strip_comments_keep_strings
+                # already preserves it).
+                out.append(" \n" if nxt == "\n" else ("  " if nxt else " "))
                 i += 2 if nxt else 1
                 continue
             if text[i:i + 3] == state:
@@ -146,7 +156,9 @@ def strip_code(text: str, is_python: bool = False) -> str:
             continue
         if state in ("'", '"', "`"):
             if ch == "\\":
-                out.append("  " if nxt else " ")
+                # Same line-continuation rule as the triple-quote
+                # branch above: preserve an escaped newline.
+                out.append(" \n" if nxt == "\n" else ("  " if nxt else " "))
                 i += 2 if nxt else 1
                 continue
             if ch == state:
@@ -534,9 +546,22 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict,
         # the `api` segment of e.g. pages/api/chat.ts and silently
         # disabled the route rules for Pages Router files whose only
         # route signal is their folder (round-2 audit finding M5).
-        # Detect segments from the file's full path; the reported file
-        # name stays rel_path.
-        path_segments = [seg.lower() for seg in fpath.parts if seg not in ("", "/")]
+        # Ancestor folders cannot be trusted wholesale, though: a
+        # library module that merely sits somewhere under a folder
+        # named `api` (e.g. /work/api/lib/client.ts) is not a route.
+        # The `api` segment therefore only counts when every folder
+        # between it and the file is a plausible route folder — a
+        # generic container such as lib/ or utils/ in between breaks
+        # the chain (round-4 maintenance). The reported file name
+        # stays rel_path.
+        dir_segments = [seg.lower() for seg in fpath.parent.parts
+                        if seg not in ("", "/", "\\")]
+        path_segments = [fpath.name.lower()]
+        if "api" in dir_segments:
+            last_api = len(dir_segments) - 1 - dir_segments[::-1].index("api")
+            between = dir_segments[last_api + 1:]
+            if not any(seg in NON_ROUTE_DIR_SEGMENTS for seg in between):
+                path_segments.append("api")
     is_api_route = (
         "api" in path_segments
         or fpath.name.lower().startswith("route.")
@@ -685,14 +710,12 @@ def scan_file(fpath: Path, root: Path, text: str, project_guards: dict,
                 if pm:
                     trigger_col = pm.group(1).split("/")[0]
             write_window = code_text[max(0, write_match.start() - 200):write_match.start() + 200]
-            col_refs = re.findall(r"(?:collection|doc)\s*\(\s*.", write_window)
             other = re.findall(r"\.collection\s*\(\s*.", write_window)
             if trigger_col and other:
                 raw_write = raw_lines[line_of(write_match.start()) - 1]
                 cm = re.search(r"\.collection\s*\(\s*[\"']([^\"']+)", raw_write)
                 if cm and cm.group(1) != trigger_col:
                     writes_other_collection = True
-            _ = col_refs
         if write_match and not has_guard and not writes_other_collection:
             add("CRITICAL", "Database Read/Write Amplifier", "recursive-trigger-self-write",
                 line_of(trigger_match.start()),
@@ -805,7 +828,10 @@ def main():
         print(f"Error: Path not found: {root}", file=sys.stderr)
         sys.exit(2)
 
-    extra_ignores = {p.strip("/").replace("\\", "/") for p in args.ignore}
+    # Convert Windows separators BEFORE stripping slashes, so a
+    # trailing backslash in `--ignore examples\demo\` cannot survive
+    # as a trailing "/" after conversion (round-3 audit minor).
+    extra_ignores = {p.replace("\\", "/").strip("/") for p in args.ignore}
     disabled_rules = frozenset(args.disable_rule)
 
     items = []
